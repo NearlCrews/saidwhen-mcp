@@ -53,7 +53,7 @@ def test_first_extraction_prints_disclosure_and_persists_marker(monkeypatch, cap
 
     err = capsys.readouterr().err
     assert "NOTICE: action extraction sends message text to OpenAI." in err
-    assert "api.openai.com" in err
+    assert "is POSTed to api.openai.com via the" in err
     assert config.ACTION_EXTRACTION_MODEL in err
     assert json.loads(marker.read_text(encoding="utf-8")) == {"acknowledged": True}
     assert marker.stat().st_mode & 0o777 == 0o600
