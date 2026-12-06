@@ -1,0 +1,12 @@
+* text=auto eol=lf
+
+*.sh text eol=lf
+*.py text eol=lf
+*.plist.template text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
+
+*.db binary
+*.sqlite binary
+*.sqlite3 binary

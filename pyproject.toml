@@ -1,0 +1,141 @@
+[build-system]
+requires = ["setuptools==84.2.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "saidwhen"
+description = "A private, searchable copy of your iMessage history on your Mac, served to AI agents over MCP."
+readme = "README.md"
+requires-python = ">=3.11,<3.16"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Nearl Crews" }]
+dynamic = ["version", "dependencies"]
+
+[project.urls]
+Repository = "https://github.com/NearlCrews/saidwhen-mcp"
+
+[project.scripts]
+saidwhen-sync = "saidwhen.sync:_entrypoint"
+saidwhen-search = "saidwhen.search:main"
+saidwhen-mcp = "saidwhen.mcp_server:main"
+saidwhen-actions = "saidwhen.actions.scanner:_entrypoint"
+saidwhen-google = "saidwhen.integrations.google_api:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+# requirements.txt stays the one list of pinned runtime dependencies.
+[tool.setuptools.dynamic]
+version = { attr = "saidwhen.version.__version__" }
+dependencies = { file = ["requirements.txt"] }
+
+[tool.pytest.ini_options]
+addopts = ["-ra", "--strict-config", "--strict-markers"]
+testpaths = ["tests"]
+
+[tool.coverage.run]
+branch = true
+source = ["src"]
+
+[tool.coverage.report]
+fail_under = 70
+show_missing = true
+skip_covered = true
+
+[tool.mypy]
+python_version = "3.11"
+files = ["src"]
+mypy_path = "src"
+check_untyped_defs = true
+disallow_untyped_defs = true
+ignore_missing_imports = true
+no_site_packages = true
+no_implicit_optional = true
+warn_redundant_casts = true
+warn_unused_configs = true
+warn_unused_ignores = true
+warn_unreachable = true
+warn_return_any = true
+no_implicit_reexport = true
+strict_equality = true
+disallow_incomplete_defs = true
+extra_checks = true
+disallow_untyped_calls = true
+disallow_any_generics = true
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["src", "."]
+
+[tool.ruff.lint]
+select = [
+  "A",
+  "ARG",
+  "ASYNC",
+  "B",
+  "BLE",
+  "C90",
+  "C4",
+  "D",
+  "DTZ",
+  "E",
+  "EXE",
+  "F",
+  "FBT",
+  "FLY",
+  "FURB",
+  "G",
+  "I",
+  "ICN",
+  "ISC",
+  "LOG",
+  "N",
+  "PERF",
+  "PIE",
+  "PLE",
+  "PLW",
+  "PT",
+  "PTH",
+  "PYI",
+  "RET",
+  "RUF",
+  "S",
+  "SIM",
+  "SLOT",
+  "TID",
+  "UP",
+  "W",
+  "YTT",
+]
+ignore = [
+  # Blank-line-before-class and summary-on-second-line conflict with their
+  # D211/D212 counterparts; magic methods and __init__ document themselves
+  # through the class docstring.
+  "D105",
+  "D107",
+  "D203",
+  "D213",
+  # Module-level caches (thread-local connections, lazily built clients) are
+  # deliberate process-wide state.
+  "PLW0603",
+  "RUF001",
+  "RUF002",
+  "RUF003",
+  # Subprocesses always use argv arrays with shell=False; dynamic SQL is
+  # limited to internal clause/placeholder construction with bound values.
+  "S603",
+  "S608",
+  "SIM105",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["ARG", "D", "S101", "S105"]
+
+[tool.ruff.lint.pep8-naming]
+# Google API client keyword arguments are camelCase by contract.
+extend-ignore-names = ["calendarId", "eventId"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 20

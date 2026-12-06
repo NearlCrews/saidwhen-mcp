@@ -1,0 +1,85 @@
+# -- Personal data (NEVER commit) --------------------------------------------
+# Message mirror, vector store, and sync/scanner state hold iMessage content.
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.abcddb
+*.db-journal
+*.sqlite-journal
+*.sqlite3-journal
+*.lance
+lancedb/
+
+# -- Secrets -----------------------------------------------------------------
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+client_secret*.json
+credentials*.json
+token*.json
+*_token.json
+*.p12
+*.pfx
+*.jks
+*.keystore
+
+# -- Python ------------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+.tox/
+.nox/
+*.egg-info/
+build/
+dist/
+
+# -- Virtualenvs -------------------------------------------------------------
+.venv/
+venv/
+env/
+ENV/
+.python-version
+.envrc
+.direnv/
+
+# -- Editors / OS ------------------------------------------------------------
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+*.bak
+*.orig
+*.rej
+*.log
+*.pid
+*.tmp
+.Trash/
+
+# -- AI coding agent artefacts -----------------------------------------------
+# Local settings, session state, and agent worktrees; none belong in the repo.
+.claude/
+.codex/
+.cursor/
+.gemini/
+.agents/
+.aider*
+.mcp.json
+CLAUDE.local.md

@@ -1,0 +1,500 @@
+"""Fail-closed Calendar backfill matching."""
+
+from __future__ import annotations
+
+import sqlite3
+
+import pytest
+
+from saidwhen import config
+from saidwhen.actions import plan_changes as action_plan_changes
+from saidwhen.actions import scanner as action_scanner
+from saidwhen.store import bursts, db
+from tests._helpers import failing_calendar_service
+from tests._provider_contacts import add_alias
+
+
+def _calendar_action(
+    *,
+    date: str,
+    time: str | None = None,
+    title: str = "Event",
+) -> action_scanner.Action:
+    return action_scanner.Action(
+        type="calendar_event",
+        title=title,
+        description="Updated context",
+        sender="Contact",
+        confidence=0.9,
+        date=date,
+        time=time,
+        source_rowids=[1],
+    )
+
+
+def _setup_backfill(monkeypatch, event: dict, actions: list[action_scanner.Action]):
+    monkeypatch.setattr(action_plan_changes, "_get_calendar_event", lambda _: event)
+    monkeypatch.setattr(
+        action_plan_changes,
+        "_find_chat_for_contact",
+        lambda _: (1, "Contact"),
+    )
+    monkeypatch.setattr(
+        action_plan_changes,
+        "_fetch_messages_around",
+        lambda *_args, **_kwargs: [{"rowid": 1}],
+    )
+    monkeypatch.setattr(
+        bursts,
+        "group_into_bursts",
+        lambda *_args, **_kwargs: [],
+    )
+    monkeypatch.setattr(action_plan_changes, "extract_actions", lambda _: actions)
+
+
+@pytest.mark.parametrize(
+    ("summary", "expected"),
+    [
+        ("[imsg from Contact] Arbitrary generated title", "Contact"),
+        ("[cancelled?] [imsg from Contact] Arbitrary generated title", "Contact"),
+        ("[imsg] Event with Legacy Contact", "Legacy Contact"),
+        ("Event with Legacy Contact", "Legacy Contact"),
+        ("Unrelated event", None),
+    ],
+)
+def test_parse_event_summary_contact_supports_current_and_legacy_titles(
+    summary,
+    expected,
+):
+    assert action_scanner._parse_event_summary_contact(summary) == expected
+
+
+@pytest.mark.parametrize(
+    ("extended", "expected"),
+    [
+        ({"private": {"imessage_search": "1", "imessage_sender": "+15550001111"}}, "+15550001111"),
+        ({"private": {"imessage_search": "1", "imessage_sender": "bad\nsender"}}, None),
+        ({"private": {"imessage_search": "1", "imessage_sender": "x" * 81}}, None),
+        ({"private": {"imessage_search": "1"}}, None),
+        ({"private": {"imessage_search": "2", "imessage_sender": "Casey"}}, None),
+        ({"private": []}, None),
+        ([], None),
+        (None, None),
+    ],
+)
+def test_clean_title_contact_requires_valid_origin_metadata(extended, expected):
+    assert (
+        action_scanner._calendar_source_contact(
+            {"summary": "Dinner", "extendedProperties": extended}
+        )
+        == expected
+    )
+
+
+def test_clean_title_backfill_uses_source_metadata_and_structured_notes(monkeypatch):
+    event = {
+        "id": "imsg123",
+        "summary": "Dinner",
+        "description": "Old",
+        "start": {"date": "2026-08-01"},
+        "created": "2026-07-30T12:00:00Z",
+        "extendedProperties": {
+            "private": {"imessage_search": "1", "imessage_sender": "+15550001111"}
+        },
+    }
+    _setup_backfill(monkeypatch, event, [_calendar_action(date="2026-08-01")])
+    contacts = []
+    monkeypatch.setattr(
+        action_plan_changes,
+        "_find_chat_for_contact",
+        lambda contact: contacts.append(contact) or (1, "Contact"),
+    )
+    captured = {}
+    monkeypatch.setattr(
+        action_plan_changes,
+        "_patch_event_description",
+        lambda event_id, description: (
+            captured.update(event_id=event_id, description=description) or True
+        ),
+    )
+
+    assert action_scanner.backfill_event("imsg123") == 0
+    assert contacts == ["+15550001111"]
+    assert "\n\nDetails\nUpdated context\n\nSource\nContact" in captured["description"]
+
+
+def test_all_day_backfill_uses_local_aware_datetime(monkeypatch, capsys):
+    event = {
+        "summary": "Event with Sensitive Person",
+        "description": "Old",
+        "start": {"date": "2026-08-01"},
+        "created": "2026-07-30T12:00:00Z",
+    }
+    _setup_backfill(
+        monkeypatch,
+        event,
+        [_calendar_action(date="2026-08-01")],
+    )
+    captured = {}
+    monkeypatch.setattr(action_scanner.config, "SHOW_MESSAGE_CONTENT", False)
+    monkeypatch.setattr(
+        action_plan_changes,
+        "_patch_event_description",
+        lambda event_id, description: (
+            captured.update(
+                event_id=event_id,
+                description=description,
+            )
+            or True
+        ),
+    )
+
+    assert action_scanner.backfill_event("event-id") == 0
+    assert captured["event_id"] == "event-id"
+    output = capsys.readouterr()
+    combined = output.out + output.err
+    assert "Sensitive Person" not in combined
+    assert "event-id" not in combined
+    assert "2026-08-01" not in combined
+
+
+@pytest.mark.parametrize(
+    "actions",
+    [
+        [_calendar_action(date="2026-08-02")],
+        [
+            _calendar_action(date="2026-08-01", title="One"),
+            _calendar_action(date="2026-08-01", title="Two"),
+        ],
+        [_calendar_action(date="2026-08-01", time="09:00")],
+    ],
+)
+def test_backfill_never_falls_back_to_unmatched_or_ambiguous_action(
+    monkeypatch,
+    actions,
+):
+    event = {
+        "summary": "Event with Contact",
+        "description": "Old",
+        "start": {"date": "2026-08-01"},
+        "created": "2026-07-30T12:00:00Z",
+    }
+    _setup_backfill(monkeypatch, event, actions)
+    monkeypatch.setattr(
+        action_plan_changes,
+        "_patch_event_description",
+        lambda *_: pytest.fail("unmatched event must not be patched"),
+    )
+
+    assert action_scanner.backfill_event("event-id") == 8
+
+
+def test_timed_backfill_normalizes_offset_to_configured_timezone():
+    event_start = action_scanner._parse_local_datetime("2026-08-01T14:00:00Z")
+    actions = [_calendar_action(date="2026-08-01", time="10:00")]
+
+    assert (
+        action_scanner._matching_actions_for_event(
+            actions,
+            event_start=event_start,
+            event_all_day=False,
+        )
+        == actions
+    )
+
+
+def test_backfill_calendar_api_calls_never_start_interactive_oauth(monkeypatch):
+    monkeypatch.setattr(action_scanner.config, "CALENDAR_ID", "x@example.com")
+    captured: dict[str, object] = {"interactive": [], "patch": None}
+    event = {
+        "id": "event-id",
+        "summary": "Event",
+        "start": {"date": "2026-08-01"},
+    }
+
+    class _Operation:
+        def __init__(self, result):
+            self.result = result
+
+        def execute(self):
+            return self.result
+
+    class _Events:
+        def get(self, *, calendarId, eventId):
+            assert calendarId == "x@example.com"
+            assert eventId == "event-id"
+            return _Operation(event)
+
+        def patch(self, *, calendarId, eventId, body):
+            captured["patch"] = (calendarId, eventId, body)
+            return _Operation({})
+
+    class _Service:
+        def events(self):
+            return _Events()
+
+    def _get_calendar_service(*, interactive: bool = True):
+        interactive_values = captured["interactive"]
+        assert isinstance(interactive_values, list)
+        interactive_values.append(interactive)
+        return _Service()
+
+    monkeypatch.setattr(
+        action_scanner.google_api,
+        "get_calendar_service",
+        _get_calendar_service,
+    )
+
+    assert action_scanner._get_calendar_event("event-id") == event
+    assert action_scanner._patch_event_description("event-id", "updated")
+    assert captured["interactive"] == [False, False]
+    assert captured["patch"] == (
+        "x@example.com",
+        "event-id",
+        {"description": "updated"},
+    )
+
+
+def _add_contact(
+    mirror,
+    *,
+    address: str,
+    name: str,
+) -> None:
+    db.upsert_contact(mirror, address, name)
+
+
+def _add_chat(
+    mirror,
+    *,
+    chat_id: int,
+    participants: str,
+    name: str = "",
+) -> None:
+    db.upsert_chat(
+        mirror,
+        chat_id,
+        f"chat-{chat_id}",
+        name,
+        participants,
+    )
+
+
+def test_backfill_contact_name_must_resolve_to_one_identity(mirror):
+    _add_contact(mirror, address="+15550000001", name="Duplicate Name")
+    _add_contact(mirror, address="+15550000002", name="Duplicate Name")
+    _add_chat(mirror, chat_id=1, participants="+15550000001")
+    mirror.commit()
+
+    assert action_scanner._find_chat_for_contact("Duplicate Name") == (
+        None,
+        None,
+    )
+
+
+def test_backfill_refuses_multiple_direct_chats_for_identity(mirror):
+    address = "+15550000003"
+    _add_contact(mirror, address=address, name="One Person")
+    _add_chat(mirror, chat_id=1, participants=address)
+    _add_chat(mirror, chat_id=2, participants=address)
+    mirror.commit()
+
+    assert action_scanner._find_chat_for_contact("One Person") == (None, None)
+
+
+def test_backfill_needs_the_whole_current_name(mirror):
+    address = "+15550000014"
+    _add_contact(mirror, address=address, name="José Example")
+    _add_chat(mirror, chat_id=1, participants=address, name="Direct")
+    add_alias(mirror, address, "Former Example", person_key="apple:icloud:1", current=False)
+    mirror.commit()
+
+    assert action_scanner._find_chat_for_contact("Jose Example") == (1, "Direct")
+    # One word of the name, or a name the card no longer carries, is a guess.
+    assert action_scanner._find_chat_for_contact("José") == (None, None)
+    assert action_scanner._find_chat_for_contact("Former Example") == (None, None)
+
+
+def test_backfill_never_selects_group_chat(mirror):
+    address = "+15550000004"
+    _add_contact(mirror, address=address, name="Group Person")
+    _add_chat(
+        mirror,
+        chat_id=1,
+        participants=f"{address},+15559999999",
+        name="A Group",
+    )
+    mirror.commit()
+
+    assert action_scanner._find_chat_for_contact("Group Person") == (None, None)
+
+
+def test_backfill_chooses_only_direct_chat_when_group_also_exists(mirror):
+    address = "+15550000005"
+    _add_contact(mirror, address=address, name="Direct Person")
+    _add_chat(mirror, chat_id=1, participants=address, name="Direct")
+    _add_chat(
+        mirror,
+        chat_id=2,
+        participants=f"{address},+15559999999",
+        name="Group",
+    )
+    mirror.commit()
+
+    assert action_scanner._find_chat_for_contact("Direct Person") == (
+        1,
+        "Direct",
+    )
+
+
+def test_backfill_uses_full_operational_identity_addresses(mirror, monkeypatch):
+    _add_chat(mirror, chat_id=7, participants="direct@example.com", name="Direct")
+    mirror.commit()
+    monkeypatch.setattr(
+        action_plan_changes.contact_store,
+        "resolve_identity",
+        lambda *_args, **_kwargs: {
+            "status": "unique",
+            "match": "exact",
+            "former_name": False,
+            "candidates": [
+                {
+                    "identity_key": "person:1",
+                    "name": "Many Addresses",
+                    "aliases": [],
+                    "addresses": ["presentation-only@example.com"],
+                    "addresses_truncated": True,
+                }
+            ],
+        },
+    )
+    monkeypatch.setattr(
+        action_plan_changes.contact_store,
+        "addresses_for_identity",
+        lambda *_args, **_kwargs: ["direct@example.com"],
+    )
+
+    assert action_scanner._find_chat_for_contact("Many Addresses") == (7, "Direct")
+
+
+def test_backfill_refuses_oversized_operational_identity(mirror, monkeypatch):
+    monkeypatch.setattr(
+        action_plan_changes.contact_store,
+        "resolve_identity",
+        lambda *_args, **_kwargs: {
+            "status": "unique",
+            "match": "exact",
+            "former_name": False,
+            "candidates": [
+                {
+                    "identity_key": "person:1",
+                    "name": "Many Addresses",
+                    "aliases": [],
+                    "addresses": [],
+                    "addresses_truncated": True,
+                }
+            ],
+        },
+    )
+    monkeypatch.setattr(
+        action_plan_changes.contact_store,
+        "addresses_for_identity",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("too many")),
+    )
+
+    assert action_scanner._find_chat_for_contact("Many Addresses") == (None, None)
+
+
+def _insert_context_message(
+    mirror,
+    *,
+    rowid: int,
+    timestamp: float,
+    chat_id: int = 1,
+) -> None:
+    db.upsert_messages(
+        mirror,
+        [
+            {
+                "rowid": rowid,
+                "guid": f"message-{rowid}",
+                "date_apple": rowid,
+                "date_unix": timestamp,
+                "sender_handle": "+15550000006",
+                "is_from_me": 0,
+                "text": f"message {rowid}",
+                "chat_id": chat_id,
+                "service": "iMessage",
+            }
+        ],
+    )
+
+
+def test_backfill_context_keeps_deterministic_nearest_messages(
+    mirror,
+    monkeypatch,
+):
+    base = 1_700_000_000.0
+    _add_chat(mirror, chat_id=1, participants="+15550000006")
+    for rowid, offset in enumerate((-500, -100, -10, 20, 200), start=1):
+        _insert_context_message(
+            mirror,
+            rowid=rowid,
+            timestamp=base + offset,
+        )
+    mirror.commit()
+    monkeypatch.setattr(config, "ACTION_CONTEXT_MAX_MESSAGES", 2)
+
+    messages = action_scanner._fetch_messages_around(
+        1,
+        base,
+        window_min=15,
+    )
+
+    assert [message["rowid"] for message in messages] == [3, 4]
+    assert messages[0]["context_truncated"] is True
+
+
+def test_backfill_context_db_error_is_sanitized(monkeypatch):
+    class _BrokenConnection:
+        def execute(self, *_args, **_kwargs):
+            raise sqlite3.OperationalError("SECRET DB DETAIL")
+
+    monkeypatch.setattr(db, "get_conn", _BrokenConnection)
+
+    with pytest.raises(RuntimeError, match="backfill context read failed") as exc:
+        action_scanner._fetch_messages_around(1, 1_700_000_000.0)
+
+    assert "SECRET DB DETAIL" not in str(exc.value)
+
+
+def test_backfill_calendar_transport_failures_are_contained(monkeypatch, capsys):
+    """Offline/refresh failures map to the documented exit codes, not a crash."""
+    import httplib2
+    from google.auth.exceptions import RefreshError
+
+    monkeypatch.setattr(action_scanner.config, "CALENDAR_ID", "x@example.com")
+    for error in (
+        httplib2.ServerNotFoundError("offline: private host"),
+        RefreshError("revoked: private token"),
+        TimeoutError("slow: private socket"),
+    ):
+        captured = failing_calendar_service(monkeypatch, error)
+        with pytest.raises(RuntimeError, match=type(error).__name__):
+            action_scanner._get_calendar_event("event-id")
+        assert action_scanner._patch_event_description("event-id", "updated") is False
+        assert action_scanner.backfill_event("event-id", dry_run=True) == 2
+        assert captured["interactive"] == [False, False, False]
+    assert "private" not in capsys.readouterr().err
+
+
+def test_backfill_calendar_helpers_require_calendar_id_before_api(monkeypatch):
+    monkeypatch.setattr(action_scanner.config, "CALENDAR_ID", "")
+    captured = failing_calendar_service(monkeypatch, AssertionError("API must not be called"))
+
+    with pytest.raises(RuntimeError, match="CALENDAR_ID not configured"):
+        action_scanner._get_calendar_event("event-id")
+    with pytest.raises(RuntimeError, match="CALENDAR_ID not configured"):
+        action_scanner._patch_event_description("event-id", "updated")
+    assert action_scanner.backfill_event("event-id", dry_run=True) == 2
+    assert captured["interactive"] == []

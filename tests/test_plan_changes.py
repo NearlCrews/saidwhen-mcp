@@ -1,0 +1,960 @@
+"""Plan-change correlation: candidates, scoring, tie-break, application."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+
+import pytest
+
+from saidwhen import config
+from saidwhen.actions import plan_changes as action_plan_changes
+from saidwhen.actions import scanner as action_scanner
+from saidwhen.store import db
+
+
+@pytest.fixture
+def mirror(mirror):
+    conn = mirror
+    conn.execute(
+        "INSERT INTO chats (chat_id, guid, display_name, participants) VALUES (?, ?, ?, ?)",
+        (1, "chat-1", "Test", "+15551112222"),
+    )
+    conn.execute(
+        "INSERT INTO chats (chat_id, guid, display_name, participants) VALUES (?, ?, ?, ?)",
+        (2, "chat-2", "Other", "+15553334444"),
+    )
+    conn.commit()
+    return conn
+
+
+_TS = 1_785_800_000.0  # 2026-08-03 local
+
+
+def _insert_msg(
+    conn: sqlite3.Connection,
+    rowid: int,
+    text: str,
+    date_unix: float = _TS,
+    chat_id: int = 1,
+) -> None:
+    db.upsert_messages(
+        conn,
+        [
+            {
+                "rowid": rowid,
+                "guid": f"g-{rowid}",
+                "date_apple": int(date_unix * 1e9),
+                "date_unix": date_unix,
+                "sender_handle": "+15551112222",
+                "is_from_me": 0,
+                "text": text,
+                "chat_id": chat_id,
+                "service": "iMessage",
+                "date_edited": None,
+                "date_retracted": None,
+                "associated_message_type": None,
+            }
+        ],
+    )
+    conn.commit()
+
+
+def _insert_created_event(
+    conn: sqlite3.Connection,
+    *,
+    key: str,
+    trigger_rowid: int,
+    title: str,
+    event_date: str,
+    event_id: str | None = None,
+    payload_json: str | None = "default",
+    status: str = "created",
+) -> None:
+    if payload_json == "default":
+        payload_json = json.dumps({"title": title, "date": event_date})
+    conn.execute(
+        """
+        INSERT INTO action_log
+            (fingerprint, source_rowids, action_type, status, external_id,
+             updated_unix, candidate_key, trigger_rowid, candidate_ordinal,
+             payload_json)
+        VALUES (?, ?, 'calendar_event', ?, ?, ?, ?, ?, 0, ?)
+        """,
+        (
+            key,
+            json.dumps([trigger_rowid]),
+            status,
+            event_id if event_id is not None else f"imsg{key}",
+            time.time(),
+            key,
+            trigger_rowid,
+            payload_json,
+        ),
+    )
+    conn.commit()
+
+
+def test_zero_candidates_for_empty_ledger(mirror):
+    _insert_msg(mirror, 100, "actually move it")
+    assert action_scanner._change_candidates(mirror, 100) == []
+
+
+def test_single_candidate_selected(mirror):
+    _insert_msg(mirror, 100, "original plan", _TS - 3600)
+    _insert_msg(mirror, 101, "actually move it")
+    _insert_created_event(
+        mirror, key="k1", trigger_rowid=100, title="Dinner", event_date="2026-08-05"
+    )
+    candidates = action_scanner._change_candidates(mirror, 101)
+    assert [c.candidate_key for c in candidates] == ["k1"]
+    assert action_scanner._score_candidates(candidates, None).candidate_key == "k1"
+
+
+def test_redacted_payload_is_skipped_not_unconstrained(mirror):
+    _insert_msg(mirror, 100, "original plan", _TS - 3600)
+    _insert_msg(mirror, 101, "actually move it")
+    _insert_created_event(
+        mirror,
+        key="k1",
+        trigger_rowid=100,
+        title="Dinner",
+        event_date="2026-08-05",
+        payload_json=None,
+    )
+    assert action_scanner._change_candidates(mirror, 101) == []
+
+
+def test_oversized_persisted_payload_is_skipped(mirror):
+    _insert_msg(mirror, 100, "original plan", _TS - 3600)
+    _insert_msg(mirror, 101, "actually move it")
+    _insert_created_event(
+        mirror,
+        key="k1",
+        trigger_rowid=100,
+        title="Dinner",
+        event_date="2026-08-05",
+        payload_json="x" * (action_scanner._MAX_PERSISTED_ACTION_JSON_CHARS + 1),
+    )
+
+    assert action_scanner._change_candidates(mirror, 101) == []
+
+
+def test_deleted_trigger_message_is_skipped(mirror):
+    _insert_msg(mirror, 101, "actually move it")
+    _insert_created_event(
+        mirror, key="k1", trigger_rowid=999, title="Dinner", event_date="2026-08-05"
+    )
+    assert action_scanner._change_candidates(mirror, 101) == []
+
+
+def test_other_chat_candidate_excluded(mirror):
+    _insert_msg(mirror, 100, "original plan", _TS - 3600, chat_id=2)
+    _insert_msg(mirror, 101, "actually move it", chat_id=1)
+    _insert_created_event(
+        mirror, key="k1", trigger_rowid=100, title="Dinner", event_date="2026-08-05"
+    )
+    assert action_scanner._change_candidates(mirror, 101) == []
+
+
+def test_date_window_excludes_stale_and_far_future(mirror):
+    _insert_msg(mirror, 100, "old plan", _TS - 3600)
+    _insert_msg(mirror, 101, "far plan", _TS - 3600)
+    _insert_msg(mirror, 102, "actually move it")
+    _insert_created_event(
+        mirror, key="old", trigger_rowid=100, title="Old", event_date="2026-07-20"
+    )
+    _insert_created_event(
+        mirror, key="far", trigger_rowid=101, title="Far", event_date="2026-12-01"
+    )
+    assert action_scanner._change_candidates(mirror, 102) == []
+
+
+def test_non_imsg_event_id_excluded(mirror):
+    _insert_msg(mirror, 100, "original plan", _TS - 3600)
+    _insert_msg(mirror, 101, "actually move it")
+    _insert_created_event(
+        mirror,
+        key="k1",
+        trigger_rowid=100,
+        title="Dinner",
+        event_date="2026-08-05",
+        event_id="humanevent123",
+    )
+    assert action_scanner._change_candidates(mirror, 101) == []
+
+
+def test_non_created_status_finds_no_candidate(mirror):
+    _insert_msg(mirror, 100, "original plan", _TS - 3600)
+    _insert_msg(mirror, 101, "actually move it")
+    _insert_created_event(
+        mirror,
+        key="k1",
+        trigger_rowid=100,
+        title="Dinner",
+        event_date="2026-08-05",
+        status="needs_review",
+    )
+    assert action_scanner._change_candidates(mirror, 101) == []
+
+
+def test_hint_weekday_resolves_two_candidates(mirror):
+    _insert_msg(mirror, 100, "plan a", _TS - 7200)
+    _insert_msg(mirror, 101, "plan b", _TS - 3600)
+    _insert_msg(mirror, 102, "actually move it")
+    _insert_created_event(
+        mirror, key="wed", trigger_rowid=100, title="Dinner", event_date="2026-08-05"
+    )
+    _insert_created_event(
+        mirror, key="fri", trigger_rowid=101, title="Movie", event_date="2026-08-07"
+    )
+    candidates = action_scanner._change_candidates(mirror, 102)
+    assert len(candidates) == 2
+    picked = action_scanner._score_candidates(candidates, "the Wednesday dinner")
+    assert picked is not None
+    assert picked.candidate_key == "wed"
+
+
+def test_ambiguous_candidates_abstain(mirror):
+    _insert_msg(mirror, 100, "plan a", _TS - 7200)
+    _insert_msg(mirror, 101, "plan b", _TS - 3600)
+    _insert_msg(mirror, 102, "actually move it")
+    _insert_created_event(
+        mirror, key="a", trigger_rowid=100, title="Dinner", event_date="2026-08-05"
+    )
+    _insert_created_event(
+        mirror, key="b", trigger_rowid=101, title="Lunch", event_date="2026-08-06"
+    )
+    assert (
+        action_scanner._score_candidates(
+            action_scanner._change_candidates(mirror, 102), "move our thing"
+        )
+        is None
+    )
+
+
+def _fake_backend(monkeypatch, content: str) -> dict:
+    from types import SimpleNamespace
+
+    calls = {"count": 0}
+
+    class _Responses:
+        @staticmethod
+        def create(**kwargs):
+            calls["count"] += 1
+            calls["kwargs"] = kwargs
+            return SimpleNamespace(
+                status="completed",
+                error=None,
+                incomplete_details=None,
+                output_text=content,
+            )
+
+    client = SimpleNamespace(responses=_Responses())
+    client.with_options = lambda **_: client
+    backend = SimpleNamespace(client=client, model="gpt-test")
+    monkeypatch.setattr(action_scanner.openai_client, "get_completion_backend", lambda: backend)
+    return calls
+
+
+_CANDIDATES = [
+    action_scanner._ChangeCandidate("a", "imsga", "Dinner", "2026-08-05"),
+    action_scanner._ChangeCandidate("b", "imsgb", "Movie", "2026-08-07"),
+]
+
+
+@pytest.fixture(autouse=True)
+def _fresh_budget():
+    action_scanner._reset_run_request_budget()
+    yield
+    action_scanner._reset_run_request_budget()
+
+
+def test_tiebreak_valid_index_is_picked(monkeypatch):
+    calls = _fake_backend(monkeypatch, '{"target_index": 1}')
+    assert action_scanner._tiebreak_change_target(_CANDIDATES, "the movie") == 1
+    assert calls["count"] == 1
+    assert calls["kwargs"]["temperature"] == 0
+
+
+def test_tiebreak_out_of_range_abstains(monkeypatch):
+    _fake_backend(monkeypatch, '{"target_index": 9}')
+    assert action_scanner._tiebreak_change_target(_CANDIDATES, "hm") is None
+
+
+def test_tiebreak_garbage_abstains(monkeypatch):
+    _fake_backend(monkeypatch, "not json at all")
+    assert action_scanner._tiebreak_change_target(_CANDIDATES, "hm") is None
+
+
+def test_tiebreak_null_abstains(monkeypatch):
+    _fake_backend(monkeypatch, '{"target_index": null}')
+    assert action_scanner._tiebreak_change_target(_CANDIDATES, "hm") is None
+
+
+def test_tiebreak_budget_exhaustion_abstains_without_request(monkeypatch):
+    calls = _fake_backend(monkeypatch, '{"target_index": 0}')
+    monkeypatch.setattr(config, "ACTION_MAX_COMPLETION_REQUESTS_PER_RUN", 0)
+    assert action_scanner._tiebreak_change_target(_CANDIDATES, "hm") is None
+    assert calls["count"] == 0
+
+
+def test_tiebreak_runtime_exhaustion_abstains_without_backend(monkeypatch):
+    action_scanner._RUN_REQUEST_BUDGET.deadline = 0.0
+    monkeypatch.setattr(
+        action_scanner.openai_client,
+        "get_completion_backend",
+        lambda: pytest.fail("expired model budget must stop before client creation"),
+    )
+
+    assert action_scanner._tiebreak_change_target(_CANDIDATES, "hm") is None
+
+
+def test_tiebreak_no_backend_abstains(monkeypatch):
+    monkeypatch.setattr(action_scanner.openai_client, "get_completion_backend", lambda: None)
+    assert action_scanner._tiebreak_change_target(_CANDIDATES, "hm") is None
+
+
+def test_tiebreak_provider_error_abstains(monkeypatch):
+    from openai import OpenAIError
+
+    _fake_backend(monkeypatch, '{"target_index": 0}')
+
+    def fail(*_args, **_kwargs):
+        raise OpenAIError("private provider detail")
+
+    monkeypatch.setattr(action_plan_changes, "_create_bounded_response", fail)
+
+    assert action_scanner._tiebreak_change_target(_CANDIDATES, "hm") is None
+
+
+def _insert_change_row(conn: sqlite3.Connection, key: str, trigger_rowid: int) -> None:
+    conn.execute(
+        """
+        INSERT INTO action_log
+            (fingerprint, source_rowids, action_type, status, external_id,
+             updated_unix, candidate_key, trigger_rowid, candidate_ordinal,
+             payload_json)
+        VALUES (?, ?, 'calendar_event', 'attempting', NULL, ?, ?, ?, 0, '{}')
+        """,
+        (key, json.dumps([trigger_rowid]), time.time(), key, trigger_rowid),
+    )
+    conn.commit()
+
+
+def _fake_calendar(
+    monkeypatch,
+    *,
+    summary: str,
+    get_status: int | None = None,
+    private: dict | None = None,
+    description: str = "[Auto-extracted...] old notes (From: +1555)",
+    event_status: str = "confirmed",
+) -> dict:
+    from types import SimpleNamespace
+
+    from googleapiclient.errors import HttpError
+
+    captured: dict = {"patched": None, "gets": 0}
+
+    class _Op:
+        def __init__(self, fn):
+            self._fn = fn
+
+        def execute(self):
+            return self._fn()
+
+    class _Events:
+        def get(self, calendarId, eventId):
+            def _run():
+                captured["gets"] += 1
+                if get_status is not None:
+                    resp = type("R", (), {"status": get_status, "reason": "x"})()
+                    raise HttpError(resp, b"err")
+                return {
+                    "id": eventId,
+                    "status": event_status,
+                    "summary": summary,
+                    "description": description,
+                    "extendedProperties": {"private": private or {}},
+                }
+
+            return _Op(_run)
+
+        def patch(self, calendarId, eventId, body):
+            def _run():
+                captured["patched"] = {"event_id": eventId, "body": body}
+                return {}
+
+            return _Op(_run)
+
+    service = SimpleNamespace(events=_Events)
+    monkeypatch.setattr(
+        action_scanner.google_api, "get_calendar_service", lambda interactive=False: service
+    )
+    monkeypatch.setattr(config, "CALENDAR_ID", "primary")
+    return captured
+
+
+def _change_action(**overrides):
+    from tests._helpers import make_action
+
+    defaults = {
+        "type": "calendar_event",
+        "date": "2026-08-06",
+        "time": "19:00",
+        "change_type": "reschedule",
+        "change_target_hint": "the dinner",
+        "source_rowids": [101],
+    }
+    defaults.update(overrides)
+    return make_action(**defaults)
+
+
+def _seed_target(mirror, *, key: str = "k1", title: str = "Dinner") -> None:
+    _insert_msg(mirror, 100, "original plan", _TS - 3600)
+    _insert_msg(mirror, 101, "actually thursday")
+    _insert_created_event(mirror, key=key, trigger_rowid=100, title=title, event_date="2026-08-05")
+    _insert_change_row(mirror, "kc", 101)
+
+
+def test_gate_off_parks_with_reason(mirror, monkeypatch):
+    monkeypatch.setattr(config, "PLAN_CHANGES_ENABLED", False)
+    _seed_target(mirror)
+    outcome = action_scanner._apply_plan_change(mirror, _change_action(), "kc", dry_run=False)
+    assert outcome == "parked"
+    row = mirror.execute(
+        "SELECT status, review_reason FROM action_log WHERE candidate_key='kc'"
+    ).fetchone()
+    assert row["status"] == "needs_review"
+    assert "disabled" in row["review_reason"]
+
+
+def test_reminder_change_parks(mirror, monkeypatch):
+    monkeypatch.setattr(config, "PLAN_CHANGES_ENABLED", True)
+    _seed_target(mirror)
+    outcome = action_scanner._apply_plan_change(
+        mirror, _change_action(type="reminder", date=None, time=None), "kc", dry_run=False
+    )
+    assert outcome == "parked"
+    row = mirror.execute("SELECT review_reason FROM action_log WHERE candidate_key='kc'").fetchone()
+    assert "reminder changes unsupported" in row["review_reason"]
+
+
+def test_reschedule_patches_pair_and_finalizes(mirror, monkeypatch):
+    monkeypatch.setattr(config, "PLAN_CHANGES_ENABLED", True)
+    _seed_target(mirror)
+    captured = _fake_calendar(monkeypatch, summary="[imsg from Casey Example] Dinner")
+
+    outcome = action_scanner._apply_plan_change(mirror, _change_action(), "kc", dry_run=False)
+
+    assert outcome == "created"
+    body = captured["patched"]["body"]
+    assert captured["patched"]["event_id"] == "imsgk1"
+    assert body["start"]["dateTime"].startswith("2026-08-06T19:00")
+    assert body["start"]["date"] is None
+    assert body["end"]["date"] is None
+    assert "Rescheduled from 2026-08-05" in body["description"]
+    row = mirror.execute(
+        "SELECT status, external_id, change_target_id FROM action_log WHERE candidate_key='kc'"
+    ).fetchone()
+    assert row["status"] == "created"
+    assert row["external_id"] is None
+    assert row["change_target_id"] == "imsgk1"
+
+
+def test_reschedule_to_all_day_clears_datetime(mirror, monkeypatch):
+    monkeypatch.setattr(config, "PLAN_CHANGES_ENABLED", True)
+    _seed_target(mirror)
+    captured = _fake_calendar(monkeypatch, summary="[imsg from Casey Example] Dinner")
+
+    outcome = action_scanner._apply_plan_change(
+        mirror, _change_action(time=None, end_time=None), "kc", dry_run=False
+    )
+
+    assert outcome == "created"
+    body = captured["patched"]["body"]
+    assert body["start"] == {"date": "2026-08-06", "dateTime": None}
+    assert body["end"] == {"date": "2026-08-07", "dateTime": None}
+
+
+def test_cancel_marks_ahead_of_origin_tag(mirror, monkeypatch):
+    monkeypatch.setattr(config, "PLAN_CHANGES_ENABLED", True)
+    _seed_target(mirror)
+    captured = _fake_calendar(monkeypatch, summary="[imsg from Casey Example] Dinner")
+
+    outcome = action_scanner._apply_plan_change(
+        mirror,
+        _change_action(change_type="cancel", date=None, time=None),
+        "kc",
+        dry_run=False,
+    )
+
+    assert outcome == "created"
+    body = captured["patched"]["body"]
+    assert body["summary"].startswith("[cancelled?] [imsg from Casey Example]")
+    assert len(body["summary"]) <= 200
+    assert "Marked cancelled" in body["description"]
+
+
+def test_cancel_is_noop_when_already_marked(mirror, monkeypatch):
+    monkeypatch.setattr(config, "PLAN_CHANGES_ENABLED", True)
+    _seed_target(mirror)
+    captured = _fake_calendar(monkeypatch, summary="[cancelled?] [imsg from Casey Example] Dinner")
+
+    outcome = action_scanner._apply_plan_change(
+        mirror,
+        _change_action(change_type="cancel", date=None, time=None),
+        "kc",
+        dry_run=False,
+    )
+
+    assert outcome == "created"
+    assert captured["patched"] is None
+
+
+def test_missing_target_dismisses_with_reason(mirror, monkeypatch):
+    monkeypatch.setattr(config, "PLAN_CHANGES_ENABLED", True)
+    _seed_target(mirror)
+    _fake_calendar(monkeypatch, summary="ignored", get_status=404)
+
+    outcome = action_scanner._apply_plan_change(mirror, _change_action(), "kc", dry_run=False)
+
+    assert outcome == "dismissed"
+    row = mirror.execute(
+        "SELECT status, review_reason FROM action_log WHERE candidate_key='kc'"
+    ).fetchone()
+    assert row["status"] == "dismissed"
+    assert "deleted" in row["review_reason"]
+
+
+@pytest.mark.parametrize("change_type", ["reschedule", "cancel"])
+def test_deleted_target_returned_as_cancelled_is_dismissed_not_patched(
+    mirror, monkeypatch, change_type
+):
+    """``events.get`` returns a deleted event with status ``cancelled``, not a 404."""
+    monkeypatch.setattr(config, "PLAN_CHANGES_ENABLED", True)
+    _seed_target(mirror)
+    captured = _fake_calendar(
+        monkeypatch,
+        summary="Dinner",
+        private={"imessage_search": "1", "imessage_sender": "+15551112222"},
+        event_status="cancelled",
+    )
+
+    outcome = action_scanner._apply_plan_change(
+        mirror, _change_action(change_type=change_type), "kc", dry_run=False
+    )
+
+    assert outcome == "dismissed"
+    assert captured["gets"] == 1
+    assert captured["patched"] is None
+    row = mirror.execute(
+        "SELECT status, review_reason, change_target_id FROM action_log WHERE candidate_key='kc'"
+    ).fetchone()
+    assert row["status"] == "dismissed"
+    assert "deleted" in row["review_reason"]
+    assert row["change_target_id"] is None
+    assert _target_payload(mirror, "k1")["date"] == "2026-08-05"
+
+
+def test_deleted_target_dry_run_reports_without_writing(mirror, monkeypatch):
+    monkeypatch.setattr(config, "PLAN_CHANGES_ENABLED", True)
+    _seed_target(mirror)
+    captured = _fake_calendar(
+        monkeypatch, summary="[imsg from Casey Example] Dinner", event_status="cancelled"
+    )
+
+    outcome = action_scanner._apply_plan_change(mirror, _change_action(), "kc", dry_run=True)
+
+    assert outcome == "dismissed"
+    assert captured["patched"] is None
+    row = mirror.execute("SELECT status FROM action_log WHERE candidate_key='kc'").fetchone()
+    assert row["status"] == "attempting"
+
+
+def test_user_edited_summary_parks(mirror, monkeypatch):
+    monkeypatch.setattr(config, "PLAN_CHANGES_ENABLED", True)
+    _seed_target(mirror)
+    captured = _fake_calendar(monkeypatch, summary="My own event now")
+
+    outcome = action_scanner._apply_plan_change(mirror, _change_action(), "kc", dry_run=False)
+
+    assert outcome == "parked"
+    assert captured["patched"] is None
+    row = mirror.execute("SELECT review_reason FROM action_log WHERE candidate_key='kc'").fetchone()
+    assert "edited by the user" in row["review_reason"]
+
+
+@pytest.mark.parametrize(
+    ("summary", "private", "expected"),
+    [
+        ("Dinner", {"imessage_search": "1"}, "created"),
+        ("User renamed the event", {"imessage_search": "1"}, "parked"),
+        ("Dinner", {}, "parked"),
+        ("Dinner", {"imessage_search": "2"}, "parked"),
+        ("My own event [imsg from Casey]", {}, "parked"),
+    ],
+)
+def test_clean_title_plan_changes_require_origin_and_original_title(
+    mirror, monkeypatch, summary, private, expected
+):
+    monkeypatch.setattr(config, "PLAN_CHANGES_ENABLED", True)
+    _seed_target(mirror)
+    captured = _fake_calendar(monkeypatch, summary=summary, private=private)
+
+    assert (
+        action_scanner._apply_plan_change(mirror, _change_action(), "kc", dry_run=False) == expected
+    )
+    assert (captured["patched"] is not None) == (expected == "created")
+
+
+@pytest.mark.parametrize("already_cancelled", [False, True])
+def test_clean_title_cancellation_is_idempotent(mirror, monkeypatch, already_cancelled):
+    monkeypatch.setattr(config, "PLAN_CHANGES_ENABLED", True)
+    title = "D" * 200
+    _seed_target(mirror, title=title)
+    marked_title = ("[cancelled?] " + title)[:200]
+    captured = _fake_calendar(
+        monkeypatch,
+        summary=marked_title if already_cancelled else title,
+        private={"imessage_search": "1"},
+    )
+
+    assert (
+        action_scanner._apply_plan_change(
+            mirror, _change_action(change_type="cancel", date=None, time=None), "kc", dry_run=False
+        )
+        == "created"
+    )
+    if already_cancelled:
+        assert captured["patched"] is None
+    else:
+        assert captured["patched"]["body"]["summary"] == marked_title
+
+
+def test_ambiguous_cancel_never_calls_model(mirror, monkeypatch):
+    monkeypatch.setattr(config, "PLAN_CHANGES_ENABLED", True)
+    _insert_msg(mirror, 100, "plan a", _TS - 7200)
+    _insert_msg(mirror, 101, "plan b", _TS - 3600)
+    _insert_msg(mirror, 102, "cancel it")
+    _insert_created_event(
+        mirror, key="a", trigger_rowid=100, title="Dinner", event_date="2026-08-05"
+    )
+    _insert_created_event(
+        mirror, key="b", trigger_rowid=101, title="Lunch", event_date="2026-08-06"
+    )
+    _insert_change_row(mirror, "kc", 102)
+    calls = _fake_backend(monkeypatch, '{"target_index": 0}')
+
+    outcome = action_scanner._apply_plan_change(
+        mirror,
+        _change_action(
+            change_type="cancel",
+            date=None,
+            time=None,
+            change_target_hint="it",
+            source_rowids=[102],
+        ),
+        "kc",
+        dry_run=False,
+    )
+
+    assert outcome == "parked"
+    assert calls["count"] == 0
+
+
+def test_dry_run_gets_but_never_patches_or_writes(mirror, monkeypatch):
+    monkeypatch.setattr(config, "PLAN_CHANGES_ENABLED", True)
+    _seed_target(mirror)
+    captured = _fake_calendar(monkeypatch, summary="[imsg from Casey Example] Dinner")
+
+    outcome = action_scanner._apply_plan_change(mirror, _change_action(), "kc", dry_run=True)
+
+    assert outcome == "created"
+    assert captured["gets"] == 1
+    assert captured["patched"] is None
+    row = mirror.execute(
+        "SELECT status, change_target_id FROM action_log WHERE candidate_key='kc'"
+    ).fetchone()
+    assert row["status"] == "attempting"
+    assert row["change_target_id"] is None
+
+
+def test_review_listing_shows_reason(mirror, capsys, monkeypatch):
+    monkeypatch.setattr(config, "SHOW_MESSAGE_CONTENT", False)
+    _insert_msg(mirror, 100, "original plan", _TS - 3600)
+    _insert_created_event(
+        mirror,
+        key="kc",
+        trigger_rowid=100,
+        title="Dinner",
+        event_date="2026-08-05",
+        status="needs_review",
+    )
+    mirror.execute(
+        "UPDATE action_log SET review_reason='plan changes disabled' WHERE candidate_key='kc'"
+    )
+    mirror.commit()
+
+    assert action_scanner._list_action_reviews(limit=10, offset=0) == 0
+    out = capsys.readouterr().out
+    assert "[plan changes disabled]" in out
+    assert "Dinner" not in out
+
+
+def test_needs_review_records_reason(mirror):
+    _insert_msg(mirror, 100, "original plan", _TS - 3600)
+    _insert_created_event(
+        mirror,
+        key="k1",
+        trigger_rowid=100,
+        title="Dinner",
+        event_date="2026-08-05",
+        status="reserved",
+    )
+    action_scanner._mark_action_needs_review(mirror, "k1", reason="no matching plan")
+    row = mirror.execute(
+        "SELECT status, review_reason FROM action_log WHERE candidate_key='k1'"
+    ).fetchone()
+    assert row["status"] == "needs_review"
+    assert row["review_reason"] == "no matching plan"
+
+
+def test_missing_calendar_id_fails_without_lookup_or_dismissal(mirror, monkeypatch):
+    """An unset calendar ID must not reach the API.
+
+    An empty ``calendarId`` produces a malformed events path whose 404 would
+    otherwise be misread as a deleted target and permanently dismissed.
+    """
+    monkeypatch.setattr(config, "PLAN_CHANGES_ENABLED", True)
+    _seed_target(mirror)
+    captured = _fake_calendar(monkeypatch, summary="ignored", get_status=404)
+    monkeypatch.setattr(config, "CALENDAR_ID", "")
+
+    for dry_run in (True, False):
+        outcome = action_scanner._apply_plan_change(mirror, _change_action(), "kc", dry_run=dry_run)
+        assert outcome == "failed"
+
+    assert captured["gets"] == 0
+    row = mirror.execute("SELECT status FROM action_log WHERE candidate_key='kc'").fetchone()
+    assert row["status"] == "attempting"
+
+
+def test_offline_patch_is_a_retryable_failure(mirror, monkeypatch, capsys):
+    import httplib2
+
+    monkeypatch.setattr(config, "PLAN_CHANGES_ENABLED", True)
+    _seed_target(mirror)
+    _fake_calendar(monkeypatch, summary="[imsg from Casey Example] Dinner")
+    service = action_scanner.google_api.get_calendar_service()
+    real_events = service.events
+
+    class _OfflinePatch:
+        def execute(self):
+            raise httplib2.ServerNotFoundError("offline: private host")
+
+    def events():
+        wrapped = real_events()
+        wrapped.patch = lambda **_kwargs: _OfflinePatch()
+        return wrapped
+
+    service.events = events
+
+    outcome = action_scanner._apply_plan_change(mirror, _change_action(), "kc", dry_run=False)
+
+    assert outcome == "failed"
+    assert "ServerNotFoundError" in capsys.readouterr().err
+    row = mirror.execute("SELECT status FROM action_log WHERE candidate_key='kc'").fetchone()
+    assert row["status"] == "attempting"
+
+
+def _stamp() -> str:
+    from datetime import datetime
+
+    return datetime.now(config.TZ).strftime("%Y-%m-%d")
+
+
+def test_appended_note_skips_identical_trailing_line():
+    line = "Rescheduled from 2026-08-05 per message on 2026-08-03."
+    existing = "[Auto-extracted...] old notes\n" + line
+
+    assert action_scanner._appended_note(existing, line) == existing
+    assert action_scanner._appended_note("[Auto-extracted...] old notes", line) == existing
+    assert action_scanner._appended_note("", line) == line
+    other = "Location updated per message on 2026-08-03."
+    assert action_scanner._appended_note(existing, other) == existing + "\n" + other
+
+
+def test_retried_reschedule_patch_does_not_duplicate_its_note(mirror, monkeypatch):
+    """A PATCH whose local finalize failed is retried; the note must not double."""
+    monkeypatch.setattr(config, "PLAN_CHANGES_ENABLED", True)
+    _seed_target(mirror)
+    line = f"Rescheduled from 2026-08-05 per message on {_stamp()}."
+    captured = _fake_calendar(
+        monkeypatch,
+        summary="[imsg from Casey Example] Dinner",
+        description="[Auto-extracted...] old notes (From: +1555)\n" + line,
+    )
+
+    assert action_scanner._apply_plan_change(mirror, _change_action(), "kc", dry_run=False)
+    description = captured["patched"]["body"]["description"]
+    assert description.count(line) == 1
+    assert description.endswith(line)
+
+
+def _target_payload(conn: sqlite3.Connection, key: str) -> dict:
+    row = conn.execute(
+        "SELECT payload_json FROM action_log WHERE candidate_key=?", (key,)
+    ).fetchone()
+    return json.loads(row["payload_json"])
+
+
+def test_two_sequential_reschedules_track_the_current_date(mirror, monkeypatch):
+    monkeypatch.setattr(config, "PLAN_CHANGES_ENABLED", True)
+    _seed_target(mirror)
+    captured = _fake_calendar(monkeypatch, summary="[imsg from Casey Example] Dinner")
+
+    first = action_scanner._apply_plan_change(
+        mirror, _change_action(date="2026-08-06", time="19:00"), "kc", dry_run=False
+    )
+    assert first == "created"
+    assert "Rescheduled from 2026-08-05 per message" in captured["patched"]["body"]["description"]
+    payload = _target_payload(mirror, "k1")
+    assert payload["date"] == "2026-08-06"
+    assert payload["time"] == "19:00"
+    assert payload["rescheduled_from"] == "2026-08-05"
+    assert payload["title"] == "Dinner"
+
+    _insert_msg(mirror, 102, "no wait, friday", _TS + 60)
+    _insert_change_row(mirror, "kc2", 102)
+    candidates = action_scanner._change_candidates(mirror, 102)
+    assert [(c.candidate_key, c.event_date) for c in candidates] == [("k1", "2026-08-06")]
+
+    second = action_scanner._apply_plan_change(
+        mirror,
+        _change_action(date="2026-08-07", time=None, end_time=None, source_rowids=[102]),
+        "kc2",
+        dry_run=False,
+    )
+    assert second == "created"
+    body = captured["patched"]["body"]
+    assert "Rescheduled from 2026-08-06 per message" in body["description"]
+    assert body["start"] == {"date": "2026-08-07", "dateTime": None}
+    payload = _target_payload(mirror, "k1")
+    assert payload["date"] == "2026-08-07"
+    assert payload["time"] is None
+    assert payload["end_time"] is None
+    assert payload["rescheduled_from"] == "2026-08-05"
+    for key in ("kc", "kc2"):
+        row = mirror.execute(
+            "SELECT status, change_target_id FROM action_log WHERE candidate_key=?", (key,)
+        ).fetchone()
+        assert (row["status"], row["change_target_id"]) == ("created", "imsgk1")
+
+
+def test_rescheduled_event_windows_from_its_new_date(mirror, monkeypatch):
+    """A plan moved out past the original window stays targetable by later changes."""
+    monkeypatch.setattr(config, "PLAN_CHANGES_ENABLED", True)
+    _seed_target(mirror)
+    _fake_calendar(monkeypatch, summary="[imsg from Casey Example] Dinner")
+
+    assert (
+        action_scanner._apply_plan_change(
+            mirror, _change_action(date="2026-09-10", time="19:00"), "kc", dry_run=False
+        )
+        == "created"
+    )
+
+    later = _TS + 37 * 86_400  # 2026-09-09: the original 2026-08-05 is out of window.
+    _insert_msg(mirror, 102, "push it one more day", later)
+    candidates = action_scanner._change_candidates(mirror, 102)
+    assert [(c.candidate_key, c.event_date) for c in candidates] == [("k1", "2026-09-10")]
+
+
+def test_persisted_reschedule_payload_stays_loadable(mirror, monkeypatch):
+    """The refreshed payload must still validate against its candidate key."""
+    from tests._helpers import make_action
+
+    monkeypatch.setattr(config, "PLAN_CHANGES_ENABLED", True)
+    original = make_action(
+        title="Dinner", date="2026-08-05", time="18:00", time_slot="evening", source_rowids=[100]
+    )
+    key = action_scanner._action_fingerprint(original)
+    _insert_msg(mirror, 100, "original plan", _TS - 3600)
+    _insert_msg(mirror, 101, "actually thursday, all day")
+    _insert_created_event(
+        mirror,
+        key=key,
+        trigger_rowid=100,
+        title="Dinner",
+        event_date="2026-08-05",
+        payload_json=action_scanner._serialize_action_payload(original),
+    )
+    _insert_change_row(mirror, "kc", 101)
+    _fake_calendar(monkeypatch, summary="[imsg from Casey Example] Dinner")
+
+    assert (
+        action_scanner._apply_plan_change(
+            mirror, _change_action(date="2026-08-06", time=None, end_time=None), "kc", dry_run=False
+        )
+        == "created"
+    )
+
+    record = action_scanner._load_action_record(mirror, key)
+    assert record is not None
+    assert record.action is not None
+    assert (record.action.date, record.action.time, record.action.end_time) == (
+        "2026-08-06",
+        None,
+        None,
+    )
+    assert record.action.time_slot is None
+
+
+def test_relocation_without_a_date_is_accepted_and_patches_only_location(mirror, monkeypatch):
+    """ "Can we move it to Sal's?" names no date; it must not fail extraction."""
+    from tests._helpers import action_payload
+
+    monkeypatch.setattr(config, "PLAN_CHANGES_ENABLED", True)
+    _seed_target(mirror)
+    captured = _fake_calendar(monkeypatch, summary="[imsg from Casey Example] Dinner")
+    action = action_scanner.Action.from_json(
+        action_payload(
+            type="calendar_event",
+            title="Dinner moved",
+            change_type="relocate",
+            change_target_hint="the dinner",
+            location="Sal's Diner",
+        ),
+        source_rowids=[101],
+        source_revision=0,
+    )
+
+    assert action is not None
+    assert action.date is None
+    assert '"change_type":"relocate"' in action_scanner._action_payload_signature(action)
+
+    outcome = action_scanner._apply_plan_change(mirror, action, "kc", dry_run=False)
+
+    assert outcome == "created"
+    body = captured["patched"]["body"]
+    assert body["location"] == "Sal's Diner"
+    assert "start" not in body
+    assert "end" not in body
+    assert _target_payload(mirror, "k1")["date"] == "2026-08-05"
+
+
+@pytest.mark.parametrize("change_type", [None, "reschedule"])
+def test_new_and_rescheduled_calendar_events_still_require_a_date(change_type):
+    from tests._helpers import action_payload
+
+    assert (
+        action_scanner.Action.from_json(
+            action_payload(type="calendar_event", change_type=change_type, location="Sal's"),
+            source_rowids=[101],
+            source_revision=0,
+        )
+        is None
+    )

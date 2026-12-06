@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/NearlCrews/saidwhen-mcp/security/advisories/new
+    about: Report vulnerabilities privately; never include messages, credentials, or local data in a public issue.
+  - name: Usage and support
+    url: https://github.com/NearlCrews/saidwhen-mcp/discussions
+    about: Ask setup and usage questions without posting private archive content.
