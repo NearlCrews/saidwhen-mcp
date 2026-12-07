@@ -20,7 +20,7 @@ configured IMSG_DATA_DIR
 stdio MCP server
   └─ local read tools; semantic/vector/hybrid search is explicit
        ▲
-       └─ MCP host (stdio) + optional skills/saidwhen
+       └─ MCP host (stdio) + optional skills/apple/saidwhen
 
 SQLite mirror → saidwhen-actions → completion provider
                                  ├─ Google Calendar API (dual-gated)
@@ -68,7 +68,7 @@ puts five commands in `.venv/bin`:
 | `integrations/google_api.py` | Separate least-privilege Contacts and Calendar OAuth stores | Google OAuth/People/Calendar |
 | `integrations/openai_client.py` | Bounded OpenAI SDK 3.x clients and response handling | OpenAI API |
 | `version.py` | Single source of the application version: the installed package's version and the one the MCP server reports | None |
-| `skills/saidwhen/SKILL.md` (repository root) | Agent skill: when to use the archive, tool selection, untrusted-text handling | None (loaded by the MCP host) |
+| `skills/apple/saidwhen/SKILL.md` (repository root) | Agent skill: when to use the archive, tool selection, untrusted-text handling | None (loaded by the MCP host) |
 
 ## Source and mirror
 

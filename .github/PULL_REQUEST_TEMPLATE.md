@@ -19,5 +19,5 @@ Describe the change and why it is needed.
 - [ ] Any message-upload or external-write path remains explicit and opt-in.
 - [ ] MCP fencing, structured errors, pagination, and response caps are intact.
 - [ ] MCP tool, parameter, or result-field changes are reflected in the tool
-      descriptions, README, and `skills/saidwhen/SKILL.md`.
+      descriptions, README, and `skills/apple/saidwhen/SKILL.md`.
 - [ ] Schema changes use a new forward-only, idempotent migration.

@@ -5,6 +5,14 @@ All notable changes are documented here. The project follows
 
 ## [Unreleased]
 
+### Changed
+
+- **Agent skill layout.** The bundled skill moved from `skills/saidwhen/`
+  to `skills/apple/saidwhen/`. Hosts that derive skill categories from the
+  folder path (Hermes `skills.external_dirs`) now list it under `apple`
+  instead of uncategorized; hosts that scan roots recursively (OpenClaw
+  `skills.load.extraDirs`) still find it as `saidwhen` from its frontmatter.
+
 ## [0.1.0] - 2026-12-06
 
 Initial public release.

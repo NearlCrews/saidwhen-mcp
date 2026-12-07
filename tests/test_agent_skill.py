@@ -10,7 +10,7 @@ from saidwhen import mcp_server
 from saidwhen.store import message_types
 from tests._helpers import ROOT
 
-SKILL = ROOT / "skills" / "saidwhen" / "SKILL.md"
+SKILL = ROOT / "skills" / "apple" / "saidwhen" / "SKILL.md"
 # Some hosts expose MCP tools as ``<server>__<tool>``, and model providers cap
 # the full name.
 PREFIXED_TOOL_NAME_MAX = 64

@@ -15,7 +15,7 @@ CURRENT_DOCS = (
     ROOT / "CONTRIBUTING.md",
     ROOT / "SECURITY.md",
     ROOT / "SUPPORT.md",
-    ROOT / "skills" / "saidwhen" / "SKILL.md",
+    ROOT / "skills" / "apple" / "saidwhen" / "SKILL.md",
     ROOT / "docs" / "architecture.md",
     ROOT / "docs" / "host-setup.md",
     ROOT / "docs" / "operations.md",

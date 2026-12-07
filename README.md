@@ -160,8 +160,11 @@ it to `1` only if you enabled semantic indexing for sync as well.
 
 Some hosts do not show a server's instructions to the model, or prefix tool
 names with the server name (`saidwhen__<tool>`). For those, load the bundled
-skill, [`skills/saidwhen/SKILL.md`](skills/saidwhen/SKILL.md), which tells
-the agent which tool fits which question.
+skill, [`skills/apple/saidwhen/SKILL.md`](skills/apple/saidwhen/SKILL.md),
+which tells the agent which tool fits which question. The `apple/` folder is
+a category: hosts that derive categories from the path (Hermes
+`skills.external_dirs`) list the skill under `apple`, while hosts that scan
+roots recursively (OpenClaw) still find it by its frontmatter name.
 
 [OpenClaw](https://openclaw.ai/) is one host that needs both steps:
 

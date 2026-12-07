@@ -54,7 +54,7 @@ suite holding every description at or under 1,050 as headroom, and avoid
 phrasings that metadata sanitizers redact. Per-argument detail and examples
 live inline in input-schema descriptions. Empty optional strings are treated
 as omitted. For such hosts, the bundled
-[`skills/saidwhen/SKILL.md`](../skills/saidwhen/SKILL.md) supplies the
+[`skills/apple/saidwhen/SKILL.md`](../skills/apple/saidwhen/SKILL.md) supplies the
 cross-tool decision guide that server instructions would otherwise carry,
 and repeats the untrusted-data rules.
 
