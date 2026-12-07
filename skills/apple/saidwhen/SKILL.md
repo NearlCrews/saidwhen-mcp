@@ -86,6 +86,15 @@ was texted: plans, addresses, codes, links, recommendations, who said what.
    `fallback` note, the first page came from local search: pass
    `mode: "local"` with `offset: next_offset` to read more.
 
+## Bulk analysis
+
+For whole-conversation reviews (hundreds of messages, "review my texts with X"),
+follow `references/conversation-analysis.md`: frame the window with
+`conversation_stats` plus a pre-window probe, page sequentially into spillover
+files, parse them with Python in execute_code (read_file mangles single-line
+JSON; `date_unix` is standard Unix epoch), compute balance/responsiveness stats,
+read the full transcript from a scratch working copy, and delete that copy after.
+
 ## Answering
 
 - Say who said it and when (name and date), and quote only the lines needed.
