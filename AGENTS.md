@@ -48,7 +48,9 @@
 - `tests/` is the mocked test suite.
 - `scripts/` holds the scheduler installer and the LaunchAgent runners.
 - `launchd/` holds the LaunchAgent plist templates.
-- `skills/` holds the bundled agent skill.
+- `skills/` holds the bundled agent skill under a category folder
+  (`skills/apple/saidwhen/`); hosts like Hermes derive the skill's category
+  from that folder, so keep the layout.
 - `docs/` holds the reference documents listed under
   [Documentation map](#documentation-map).
 - `.github/` holds the CI workflows and the issue and pull-request templates.
@@ -77,7 +79,7 @@ root.
   hosts never show the server `instructions` to the model, and must fit the
   length limit that `tests/test_mcp_llm_surface.py` enforces (1,050
   characters; the reason is in `docs/llm-safety.md`).
-- `skills/saidwhen/SKILL.md` is the bundled agent skill (when to use
+- `skills/apple/saidwhen/SKILL.md` is the bundled agent skill (when to use
   the archive, which tool fits which question). Update it with any tool,
   parameter, or result-field change; `tests/test_agent_skill.py` checks
   that it names every registered tool.
