@@ -60,7 +60,8 @@ def _sandbox_private_paths(monkeypatch, tmp_path):
     action_module = sys.modules.get("saidwhen.actions.scanner")
     if action_module is not None:
         monkeypatch.setattr(action_module, "STATE_FILE", data_dir / "scanner_state.json")
-        monkeypatch.setattr(action_module, "_LOCK_FILE", data_dir / "scanner_state.lock")
+        # The same file sync and search lock, as in production.
+        monkeypatch.setattr(action_module, "_LOCK_FILE", data_dir / "sync.lock")
     yield
     db.close_conn()
 

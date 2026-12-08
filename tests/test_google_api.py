@@ -531,3 +531,178 @@ def test_refresh_os_error_is_sanitized(google_api_module, tmp_path, monkeypatch)
     ) as caught:
         google_api_module.get_credentials(interactive=False)
     assert "/private/network/detail" not in str(caught.value)
+
+
+class _ScriptedSocket:
+    """A socket that records what is sent and replays one canned HTTP reply."""
+
+    def __init__(self, reply: bytes, sent: list[bytes]) -> None:
+        self._reply = reply
+        self._sent = sent
+        self.read_bytes = 0
+
+    def sendall(self, data) -> None:
+        self._sent.append(bytes(data))
+
+    def makefile(self, *_args, **_kwargs):
+        import io
+
+        owner = self
+
+        class _Counting(io.BytesIO):
+            def read(self, size=-1):
+                data = super().read(size)
+                owner.read_bytes += len(data)
+                return data
+
+            def readinto(self, buffer):
+                count = super().readinto(buffer)
+                owner.read_bytes += count
+                return count
+
+        return _Counting(self._reply)
+
+    def settimeout(self, _timeout) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+
+@pytest.fixture
+def scripted_transport(monkeypatch, google_api_module):
+    """A real ``_BoundedHttp`` whose connections talk to scripted sockets.
+
+    httplib2's own request and read path runs unmodified; only the socket is
+    replaced, so nothing leaves the process.
+    """
+    state: dict = {"sent": [], "sockets": [], "reply": b""}
+
+    def connect(connection) -> None:
+        connection.sock = _ScriptedSocket(state["reply"], state["sent"])
+        state["sockets"].append(connection.sock)
+
+    for connection_type in (
+        google_api_module._BoundedHTTPConnection,
+        google_api_module._BoundedHTTPSConnection,
+    ):
+        monkeypatch.setattr(connection_type, "connect", connect)
+    monkeypatch.setattr(google_api_module, "GOOGLE_MAX_RESPONSE_BYTES", 8)
+    inflated = []
+    original = google_api_module.httplib2._decompressContent
+    monkeypatch.setattr(
+        google_api_module.httplib2,
+        "_decompressContent",
+        lambda response, content, *args: (
+            inflated.append(len(content)) or original(response, content, *args)
+        ),
+    )
+    state["inflated"] = inflated
+    state["transport"] = google_api_module._BoundedHttp(timeout=1)
+    return state
+
+
+def _reply(headers: list[str], body: bytes) -> bytes:
+    return ("HTTP/1.1 200 OK\r\n" + "".join(f"{h}\r\n" for h in headers) + "\r\n").encode() + body
+
+
+def _chunked(body: bytes, size: int = 4) -> bytes:
+    chunks = [body[i : i + size] for i in range(0, len(body), size)]
+    return b"".join(b"%x\r\n%s\r\n" % (len(chunk), chunk) for chunk in chunks) + b"0\r\n\r\n"
+
+
+@pytest.mark.parametrize("scheme", ["http", "https"])
+def test_declared_oversized_body_is_refused_unread(scripted_transport, scheme):
+    body = b"x" * 5_000_000
+    scripted_transport["reply"] = _reply([f"Content-Length: {len(body)}"], body)
+
+    with pytest.raises(OSError, match="byte limit"):
+        scripted_transport["transport"].request(f"{scheme}://www.googleapis.com/test")
+
+    # Refused from the header alone: the body never reached httplib2's buffer.
+    assert scripted_transport["inflated"] == []
+    assert scripted_transport["sockets"][0].read_bytes < 100_000
+    assert len(scripted_transport["sent"]) == 1
+    connection = scripted_transport["transport"].connections[f"{scheme}:www.googleapis.com"]
+    assert connection.sock is None
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [["Transfer-Encoding: chunked"], ["Connection: close"]],
+    ids=["chunked", "until-close"],
+)
+def test_undeclared_oversized_body_stops_one_byte_past_the_limit(
+    scripted_transport, google_api_module, headers
+):
+    body = b"x" * 5_000_000
+    encoded = _chunked(body, size=4096) if "chunked" in headers[0] else body
+    scripted_transport["reply"] = _reply(headers, encoded)
+    read_sizes = []
+    real_read = google_api_module.http.client.HTTPResponse.read
+
+    def recording_read(response, amt=None):
+        read_sizes.append(amt)
+        return real_read(response, amt)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(google_api_module.http.client.HTTPResponse, "read", recording_read)
+        with pytest.raises(OSError, match="byte limit"):
+            scripted_transport["transport"].request("https://www.googleapis.com/test")
+
+    assert read_sizes == [9]
+    assert scripted_transport["inflated"] == []
+    assert len(scripted_transport["sent"]) == 1
+
+
+def test_compressed_body_is_refused_before_it_is_inflated(scripted_transport):
+    import gzip
+
+    bomb = gzip.compress(b"\0" * 5_000_000)
+    scripted_transport["reply"] = _reply(
+        [f"Content-Length: {len(bomb)}", "Content-Encoding: gzip"], bomb
+    )
+
+    with pytest.raises(OSError, match="encoded response"):
+        scripted_transport["transport"].request("https://www.googleapis.com/test")
+
+    assert scripted_transport["inflated"] == []
+    assert len(scripted_transport["sent"]) == 1
+
+
+@pytest.mark.parametrize("framing", ["length", "chunked"])
+def test_body_at_the_limit_is_returned_and_the_connection_reused(scripted_transport, framing):
+    body = b"12345678"
+    scripted_transport["reply"] = (
+        _reply([f"Content-Length: {len(body)}"], body)
+        if framing == "length"
+        else _reply(["Transfer-Encoding: chunked"], _chunked(body))
+    )
+    transport = scripted_transport["transport"]
+
+    response, content = transport.request("https://www.googleapis.com/test")
+
+    assert (response.status, content) == (200, body)
+    assert b"accept-encoding: identity" in scripted_transport["sent"][0].lower()
+    # The body was read to its end, so the connection stays open for reuse.
+    assert transport.request("https://www.googleapis.com/test")[1] == body
+    assert len(scripted_transport["sockets"]) == 1
+    assert len(scripted_transport["sent"]) == 2
+
+
+def test_caller_supplied_connection_type_is_kept(monkeypatch, google_api_module):
+    captured = {}
+
+    def fake_request(*_args, **kwargs):
+        captured.update(kwargs)
+        return {"content-encoding": "identity"}, b"{}"
+
+    monkeypatch.setattr(google_api_module.httplib2.Http, "request", fake_request)
+    transport = google_api_module._BoundedHttp(timeout=1)
+
+    transport.request("https://www.googleapis.com/test")
+    assert captured["connection_type"] is google_api_module._BoundedHTTPSConnection
+    transport.request("http://localhost/test")
+    assert captured["connection_type"] is google_api_module._BoundedHTTPConnection
+    transport.request("https://www.googleapis.com/test", connection_type=dict)
+    assert captured["connection_type"] is dict

@@ -17,7 +17,7 @@ Repository = "https://github.com/NearlCrews/saidwhen-mcp"
 
 [project.scripts]
 saidwhen-sync = "saidwhen.sync:_entrypoint"
-saidwhen-search = "saidwhen.search:main"
+saidwhen-search = "saidwhen.search:_entrypoint"
 saidwhen-mcp = "saidwhen.mcp_server:main"
 saidwhen-actions = "saidwhen.actions.scanner:_entrypoint"
 saidwhen-google = "saidwhen.integrations.google_api:main"

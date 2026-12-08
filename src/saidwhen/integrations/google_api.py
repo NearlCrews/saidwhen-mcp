@@ -25,11 +25,13 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import stat
 import sys
 import threading
+import urllib.parse
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -367,8 +369,52 @@ _calendar_service: Resource | None = None
 _service_lock = threading.Lock()
 
 
+_RESPONSE_TOO_LARGE = "Google API response exceeded its byte limit"
+_RESPONSE_ENCODED = "Google API returned an encoded response"
+
+
+class _ResponseRefusedError(OSError):
+    """A response body was refused before it was read."""
+
+
+def _is_identity_encoding(value: object) -> bool:
+    return str("identity" if value is None else value).strip().casefold() in {"", "identity"}
+
+
+class _BoundedHTTPResponse(http.client.HTTPResponse):
+    """Response whose whole-body ``read()`` stops at the Google byte limit.
+
+    httplib2 buffers every body with one ``read()`` and inflates it before
+    :meth:`_BoundedHttp.request` sees anything. Refusing here means an
+    oversized or compressed body is never held in memory. The error is
+    raised outside httplib2's retry loop, so the request is not sent again.
+    """
+
+    def read(self, amt: int | None = None) -> bytes:
+        if amt is not None:
+            return super().read(amt)
+        if not _is_identity_encoding(self.getheader("content-encoding")):
+            raise _ResponseRefusedError(_RESPONSE_ENCODED)
+        # ``length`` is what Content-Length still promises; None when the
+        # body is chunked or runs until the connection closes.
+        if self.length is not None and self.length > GOOGLE_MAX_RESPONSE_BYTES:
+            raise _ResponseRefusedError(_RESPONSE_TOO_LARGE)
+        content = super().read(GOOGLE_MAX_RESPONSE_BYTES + 1)
+        if len(content) > GOOGLE_MAX_RESPONSE_BYTES:
+            raise _ResponseRefusedError(_RESPONSE_TOO_LARGE)
+        return content
+
+
+class _BoundedHTTPSConnection(httplib2.HTTPSConnectionWithTimeout):
+    response_class = _BoundedHTTPResponse
+
+
+class _BoundedHTTPConnection(httplib2.HTTPConnectionWithTimeout):
+    response_class = _BoundedHTTPResponse
+
+
 class _BoundedHttp(httplib2.Http):
-    """httplib2 transport that rejects oversized API bodies before parsing."""
+    """httplib2 transport that never buffers or parses an oversized API body."""
 
     def request(
         self,
@@ -385,17 +431,30 @@ class _BoundedHttp(httplib2.Http):
         # endpoints. Refuse redirects so an authorization header or private
         # request body cannot be replayed to a different origin.
         redirections = 0
-        response, content = super().request(
-            uri,
-            method=method,
-            body=body,
-            headers=request_headers,
-            redirections=redirections,
-            connection_type=connection_type,
-        )
-        encoding = str(response.get("content-encoding", "identity")).strip().casefold()
-        if encoding not in {"", "identity"}:
-            raise OSError("Google API returned an encoded response")
+        if connection_type is None:
+            # The connection's response class bounds the read itself; the
+            # checks after the call are a second line of defence.
+            scheme = urllib.parse.urlsplit(uri).scheme.casefold()
+            connection_type = (
+                _BoundedHTTPSConnection if scheme == "https" else _BoundedHTTPConnection
+            )
+        try:
+            response, content = super().request(
+                uri,
+                method=method,
+                body=body,
+                headers=request_headers,
+                redirections=redirections,
+                connection_type=connection_type,
+            )
+        except _ResponseRefusedError:
+            # The refused body is still unread on its connection, which must
+            # not carry another request.
+            for connection in self.connections.values():
+                connection.close()
+            raise
+        if not _is_identity_encoding(response.get("content-encoding")):
+            raise OSError(_RESPONSE_ENCODED)
         declared = response.get("content-length")
         if declared is not None:
             try:
@@ -403,9 +462,9 @@ class _BoundedHttp(httplib2.Http):
             except (TypeError, ValueError):
                 raise OSError("Google API returned an invalid content length") from None
             if declared_size < 0 or declared_size > GOOGLE_MAX_RESPONSE_BYTES:
-                raise OSError("Google API response exceeded its byte limit")
+                raise OSError(_RESPONSE_TOO_LARGE)
         if not isinstance(content, bytes) or len(content) > GOOGLE_MAX_RESPONSE_BYTES:
-            raise OSError("Google API response exceeded its byte limit")
+            raise OSError(_RESPONSE_TOO_LARGE)
         return response, content
 
 

@@ -258,6 +258,7 @@ def _insert_msg(
     chat_id: int = 1,
     is_from_me: int = 0,
     sender: str = "+15551112222",
+    **extra: object,
 ) -> None:
     db.upsert_messages(
         conn,
@@ -272,6 +273,7 @@ def _insert_msg(
                 "text": text,
                 "chat_id": chat_id,
                 "service": "iMessage",
+                **extra,
             }
         ],
     )
@@ -429,3 +431,58 @@ def test_fetch_burst_context_keeps_nearest_bounded_window(
 
     assert [message["rowid"] for message in out] == [4, 5]
     assert all(message["context_truncated"] is True for message in out)
+
+
+def test_fetch_burst_context_leaves_out_tapbacks_and_unsent_messages(mirror):
+    """Neither is something a person said; both stay out of prompts and excerpts."""
+    base = 1_700_000_000.0
+    _insert_msg(mirror, 1, "dinner at 7?", base - 300)
+    _insert_msg(
+        mirror,
+        2,
+        "Contact A reacted (loved) to: 'dinner at 7?'",
+        base - 240,
+        associated_message_guid="g-1",
+        associated_message_type=2000,
+    )
+    _insert_msg(
+        mirror,
+        3,
+        "Contact A removed reaction (loved) from: 'dinner at 7?'",
+        base - 200,
+        associated_message_guid="g-1",
+        associated_message_type=3000,
+    )
+    _insert_msg(mirror, 4, "[unsent]", base - 180, date_retracted=700_000_000_000_000_000)
+    # A threaded reply carries a parent GUID but is ordinary conversation.
+    _insert_msg(
+        mirror, 5, "yes, see you then", base - 120, associated_message_guid="g-1", is_from_me=1
+    )
+    _insert_msg(mirror, 6, "edited but kept", base - 60, date_edited=700_000_000_000_000_000)
+    mirror.commit()
+
+    out = bursts.fetch_burst_context(1, before_ts=base, lookback_min=15)
+
+    assert [m["rowid"] for m in out] == [1, 5, 6]
+
+
+def test_filtered_rows_do_not_use_up_the_context_limit(mirror, monkeypatch):
+    base = 1_700_000_000.0
+    monkeypatch.setattr(config, "ACTION_CONTEXT_MAX_MESSAGES", 2)
+    _insert_msg(mirror, 1, "first", base - 300)
+    _insert_msg(mirror, 2, "second", base - 240)
+    for rowid in (3, 4, 5):
+        _insert_msg(
+            mirror,
+            rowid,
+            "Contact A reacted (liked) to: 'second'",
+            base - 100 + rowid,
+            associated_message_guid="g-2",
+            associated_message_type=2001,
+        )
+    mirror.commit()
+
+    out = bursts.fetch_burst_context(1, before_ts=base, lookback_min=15)
+
+    assert [m["rowid"] for m in out] == [1, 2]
+    assert "context_truncated" not in out[0]

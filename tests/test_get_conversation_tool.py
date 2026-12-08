@@ -208,3 +208,52 @@ def test_allocate_body_budgets_water_fills():
     assert budgets[1] + budgets[2] == 440
     assert mcp_server._allocate_body_budgets([], 500, minimum=8) == []
     assert mcp_server._allocate_body_budgets([900, 900], 0, minimum=8) == [8, 8]
+
+
+def _clampable_page(n):
+    page = _fake_conv(n)
+    for index, row in enumerate(page["results"]):
+        row["date_unix"] = 1_700_000_000.125 - index
+        row["message_id"] = 9_000_000_000 + index
+    return page
+
+
+def test_rewritten_cursor_never_pushes_a_clamped_page_past_the_cap(monkeypatch):
+    """The last page has ``next_cursor: null``; a clamp swaps in a real, longer cursor."""
+    page = _clampable_page(12)
+    monkeypatch.setattr(mcp_server, "get_conversation_page", lambda **_: page)
+    monkeypatch.setattr(mcp_server, "MAX_RESPONSE_CHARS", 10**9)
+    full_size = mcp_server._json_size(mcp_server.tool_get_conversation(contact="Alice"))
+
+    # Every byte offset within one row's width is tried, so some caps leave
+    # fewer spare bytes than the cursor needs.
+    clamped = 0
+    for cap in range(full_size - 400, full_size):
+        monkeypatch.setattr(mcp_server, "MAX_RESPONSE_CHARS", cap)
+        out = mcp_server.tool_get_conversation(contact="Alice")
+        assert "error" not in out
+        assert mcp_server._json_size(out) <= cap, cap
+        assert 0 < out["count"] < 12
+        last = out["results"][-1]
+        assert out["next_cursor"] == mcp_server._encode_cursor(
+            last["date_unix"], last["message_id"]
+        )
+        assert out["has_more"] is True
+        assert "next_offset" not in out
+        clamped += 1
+    assert clamped == 400
+
+
+def test_single_shrunk_message_leaves_room_for_its_cursor(monkeypatch):
+    page = _clampable_page(2)
+    page["results"][0]["text"] = "w" * 4_000
+    monkeypatch.setattr(mcp_server, "get_conversation_page", lambda **_: page)
+    monkeypatch.setattr(mcp_server, "MIN_BODY_BYTES", 4_000)
+
+    for cap in range(1_500, 1_560):
+        monkeypatch.setattr(mcp_server, "MAX_RESPONSE_CHARS", cap)
+        out = mcp_server.tool_get_conversation(contact="Alice")
+        assert "error" not in out
+        assert mcp_server._json_size(out) <= cap, cap
+        assert out["count"] == 1
+        assert out["results"][0]["body_truncated"] is True

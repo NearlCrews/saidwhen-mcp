@@ -14,7 +14,7 @@ from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
-from saidwhen import sync
+from saidwhen import config, sync
 from saidwhen.actions import extraction as action_extraction
 from saidwhen.actions import ledger as action_ledger
 from saidwhen.store import db
@@ -278,6 +278,15 @@ def insert_chunk(mirror: sqlite3.Connection, chunk_id: str, *, embedded: bool) -
         "participants,document,embedded) VALUES(?,1,0,1,2,'','private chunk text',?)",
         (chunk_id, int(embedded)),
     )
+
+
+def make_lance_store() -> None:
+    """Leave a LanceDB store on disk: the directory plus one table folder.
+
+    An empty directory is not a store (``sync._semantic_store_absent``), so
+    tests modelling an earlier opt-in must put a table in it.
+    """
+    (config.LANCEDB_DIR / "messages.lance").mkdir(parents=True)
 
 
 class FakeLanceTable:

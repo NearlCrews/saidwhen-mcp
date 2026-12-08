@@ -890,6 +890,26 @@ def _fit_conversation_bodies(
     return fitted
 
 
+def _longest_row_cursor(entries: list[dict[str, Any]]) -> str | None:
+    """Return the longest ``next_cursor`` any of these rows could produce.
+
+    A clamped page ends at whichever row still fits, which is only known
+    after clamping. Clamping with this value in place reserves enough bytes
+    for the real cursor. Rows without usable paging metadata are skipped; the
+    caller reports them if one ends the page.
+    """
+    longest: str | None = None
+    for entry in entries:
+        cursor_time = _finite_number(entry.get("date_unix"))
+        cursor_id = _plain_int(entry.get("message_id"))
+        if cursor_time is None or cursor_id is None:
+            continue
+        cursor = _encode_cursor(cursor_time, cursor_id)
+        if longest is None or len(cursor) > len(longest):
+            longest = cursor
+    return longest
+
+
 def _shrink_first_result(
     payload: dict[str, Any],
     result: dict[str, Any],
@@ -1380,6 +1400,16 @@ def tool_get_conversation(
     if "error" in payload:
         return payload
     if len(payload.get("results", [])) < len(entries):
+        # Dropped rows end the page early, so next_cursor must name the last
+        # row kept, and that cursor is longer than the null (or no longer
+        # than the longest cursor) it replaces. Clamp again with the longest
+        # cursor any row could need in its place, so that writing the real
+        # one below can only shrink the response.
+        payload = _clamp_response(
+            {**envelope, "next_cursor": _longest_row_cursor(entries), "results": entries}
+        )
+        if "error" in payload:
+            return payload
         returned = payload.get("results", [])
         if not returned:
             return _error(
@@ -1546,6 +1576,8 @@ def tool_conversation_stats(
 
 # How long the status tool waits for the write lock its index check needs.
 _FTS_CHECK_BUSY_TIMEOUT_MS = 250
+# Primary SQLite result codes meaning another connection holds the lock.
+_WRITE_LOCK_HELD_CODES = frozenset({sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED})
 
 
 # The last live comparison: the connection, its generation, and the verdict.
@@ -1568,7 +1600,10 @@ def _fts_matches_messages(mirror: sqlite3.Connection) -> bool:
     verdict cannot change while the mirror does not, so a live verdict is
     reused until the mirror's generation moves. While sync holds the lock,
     report what sync last recorded instead of blocking, or calling the index
-    broken; that answer is not kept, so the next call compares again.
+    broken; that answer is not kept, so the next call compares again. Any
+    other failure to compare (a missing index table, an I/O error) is not a
+    held lock: the index is reported unhealthy, never vouched for by an
+    earlier check.
     """
     global _fts_verdict
     if (
@@ -1581,7 +1616,12 @@ def _fts_matches_messages(mirror: sqlite3.Connection) -> bool:
     mirror.execute(f"PRAGMA busy_timeout={_FTS_CHECK_BUSY_TIMEOUT_MS}")
     try:
         matches = db.fts_index_matches_messages(mirror)
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as error:
+        # Extended codes such as SQLITE_BUSY_SNAPSHOT keep the primary code in
+        # their low byte.
+        code = getattr(error, "sqlite_errorcode", None)
+        if not isinstance(code, int) or code & 0xFF not in _WRITE_LOCK_HELD_CODES:
+            return False
         return db.fts_check_age(mirror) is not None
     finally:
         mirror.execute(f"PRAGMA busy_timeout={busy_timeout}")
@@ -1713,8 +1753,9 @@ def _index_status_impl() -> dict[str, Any]:
         "oldest_pending_chunk_rebuild_unix": _finite_number(
             row["oldest_pending_chunk_rebuild_unix"]
         ),
-        "oldest_message": config.format_ts(row["oldest"]) if row["oldest"] else None,
-        "newest_message": config.format_ts(row["newest"]) if row["newest"] else None,
+        # Null only for an empty mirror; zero is a stored date like any other.
+        "oldest_message": (config.format_ts(row["oldest"]) if row["oldest"] is not None else None),
+        "newest_message": (config.format_ts(row["newest"]) if row["newest"] is not None else None),
         "contacts": row["contacts"],
         "resolved_contacts": row["resolved_contacts"],
         "current_aliases": row["current_aliases"],

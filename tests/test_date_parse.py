@@ -142,3 +142,29 @@ def test_date_only_bound_uses_first_real_instant_after_midnight_gap(monkeypatch)
     assert localized.isoformat() == "2026-09-06T01:00:00-03:00"
     with pytest.raises(ValueError, match="not a real local time"):
         search._parse_date("2026-09-06 00:00")
+
+
+@pytest.mark.parametrize("spelling", ["2026-09-06", "2026-9-6", "2026-09-6", "20260906"])
+def test_every_date_only_spelling_skips_a_midnight_gap(monkeypatch, spelling):
+    """Chile springs forward at 00:00, so local midnight on 2026-09-06 never happens."""
+    timezone = ZoneInfo("America/Santiago")
+    monkeypatch.setattr(config, "TIMEZONE", "America/Santiago")
+    monkeypatch.setattr(config, "TZ", timezone)
+
+    localized = datetime.fromtimestamp(search._parse_date(spelling), tz=timezone)
+
+    assert localized.isoformat() == "2026-09-06T01:00:00-03:00"
+
+
+@pytest.mark.parametrize("spelling", ["2021-10-29", "20211029"])
+def test_every_date_only_spelling_takes_the_first_of_a_repeated_midnight(monkeypatch, spelling):
+    """Jordan fell back from 01:00 to 00:00 on 2021-10-29: that midnight happened twice."""
+    timezone = ZoneInfo("Asia/Amman")
+    monkeypatch.setattr(config, "TIMEZONE", "Asia/Amman")
+    monkeypatch.setattr(config, "TZ", timezone)
+
+    localized = datetime.fromtimestamp(search._parse_date(spelling), tz=timezone)
+
+    assert localized.isoformat() == "2021-10-29T00:00:00+03:00"
+    with pytest.raises(ValueError, match="explicit UTC offset"):
+        search._parse_date("2021-10-29 00:00")

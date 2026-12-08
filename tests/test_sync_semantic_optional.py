@@ -14,7 +14,13 @@ import pytest
 
 from saidwhen import config, sync
 from saidwhen.store import db
-from tests._helpers import FakeLanceTable, build_chunks, mirror_message
+from tests._helpers import (
+    FakeLanceTable,
+    build_chunks,
+    make_lance_store,
+    mirror_message,
+    pending_vector_deletions,
+)
 
 
 @pytest.fixture
@@ -77,7 +83,7 @@ def test_purge_still_scrubs_an_existing_store_when_indexing_is_disabled(
     """Disabling semantic search later must not leave old vectors behind."""
     _seed_chat(mirror)
     monkeypatch.setattr(config, "ENABLE_SEMANTIC_INDEX", False)
-    config.LANCEDB_DIR.mkdir(parents=True)
+    make_lance_store()
     table = FakeLanceTable()
     monkeypatch.setattr(sync, "get_lance_table", lambda: table)
 
@@ -91,3 +97,34 @@ def test_rebuild_fts_without_a_store_does_not_create_one(lancedb_unavailable, ca
 
     assert "Semantic indexing is disabled" in capsys.readouterr().out
     assert not config.LANCEDB_DIR.exists()
+
+
+def test_empty_store_directory_left_by_setup_counts_as_no_store(mirror, lancedb_unavailable):
+    """Earlier ``setup.sh`` versions created an empty ``lancedb`` folder on every install."""
+    _seed_chat(mirror)
+    config.LANCEDB_DIR.mkdir(parents=True)
+
+    assert sync._semantic_store_absent()
+    assert sync.rebuild_local_index() == (2, 1)
+    assert sync.purge_before(150.0) == (1, 1, 0)
+    sync.rebuild_fts_index()
+
+    assert sync._read_semantic_health(mirror)["status"] == "ready"
+    assert pending_vector_deletions(mirror) == []
+    assert list(config.LANCEDB_DIR.iterdir()) == []
+
+
+@pytest.mark.parametrize("kind", ["table", "file", "symlink", "enabled"])
+def test_anything_but_an_empty_directory_is_still_a_store(tmp_path, monkeypatch, kind):
+    monkeypatch.setattr(config, "ENABLE_SEMANTIC_INDEX", kind == "enabled")
+    config.DATA_DIR.mkdir(parents=True)
+    if kind == "table":
+        make_lance_store()
+    elif kind == "file":
+        config.LANCEDB_DIR.write_bytes(b"")
+    elif kind == "symlink":
+        target = tmp_path / "elsewhere"
+        target.mkdir()
+        config.LANCEDB_DIR.symlink_to(target, target_is_directory=True)
+
+    assert not sync._semantic_store_absent()

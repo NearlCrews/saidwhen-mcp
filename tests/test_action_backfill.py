@@ -411,6 +411,7 @@ def _insert_context_message(
     rowid: int,
     timestamp: float,
     chat_id: int = 1,
+    **extra: object,
 ) -> None:
     db.upsert_messages(
         mirror,
@@ -425,6 +426,7 @@ def _insert_context_message(
                 "text": f"message {rowid}",
                 "chat_id": chat_id,
                 "service": "iMessage",
+                **extra,
             }
         ],
     )
@@ -453,6 +455,30 @@ def test_backfill_context_keeps_deterministic_nearest_messages(
 
     assert [message["rowid"] for message in messages] == [3, 4]
     assert messages[0]["context_truncated"] is True
+
+
+def test_backfill_never_reads_tapbacks_or_unsent_messages(mirror):
+    """Inbound rows here are triggers, so a reaction must not become one."""
+    base = 1_700_000_000.0
+    _add_chat(mirror, chat_id=1, participants="+15550000006")
+    _insert_context_message(mirror, rowid=1, timestamp=base - 60)
+    _insert_context_message(
+        mirror,
+        rowid=2,
+        timestamp=base - 30,
+        associated_message_guid="message-1",
+        associated_message_type=2001,
+    )
+    _insert_context_message(mirror, rowid=3, timestamp=base, date_retracted=700_000_000_000_000_000)
+    _insert_context_message(
+        mirror, rowid=4, timestamp=base + 30, associated_message_guid="message-1"
+    )
+    mirror.commit()
+
+    messages = action_scanner._fetch_messages_around(1, base, window_min=15)
+
+    assert [message["rowid"] for message in messages] == [1, 4]
+    assert [message["is_context"] for message in messages] == [False, False]
 
 
 def test_backfill_context_db_error_is_sanitized(monkeypatch):
@@ -498,3 +524,51 @@ def test_backfill_calendar_helpers_require_calendar_id_before_api(monkeypatch):
         action_scanner._patch_event_description("event-id", "updated")
     assert action_scanner.backfill_event("event-id", dry_run=True) == 2
     assert captured["interactive"] == []
+
+
+@pytest.fixture
+def santiago(monkeypatch):
+    """Chile springs forward at 00:00 on 2026-09-06: that day has no local midnight."""
+    from zoneinfo import ZoneInfo
+
+    monkeypatch.setattr(config, "TIMEZONE", "America/Santiago")
+    monkeypatch.setattr(config, "TZ", ZoneInfo("America/Santiago"))
+
+
+@pytest.mark.parametrize("value", ["2026-09-06", "20260906"])
+def test_all_day_start_on_a_midnight_gap_day_is_the_first_real_instant(santiago, value):
+    parsed = action_scanner._parse_local_datetime(value)
+
+    assert parsed.isoformat() == "2026-09-06T01:00:00-03:00"
+
+
+def test_timed_start_in_a_gap_is_still_rejected(santiago):
+    with pytest.raises(ValueError, match="not a real local time"):
+        action_scanner._parse_local_datetime("2026-09-06T00:30:00")
+    assert (
+        action_scanner._parse_local_datetime("2026-09-06T00:30:00-04:00").isoformat()
+        == "2026-09-06T01:30:00-03:00"
+    )
+
+
+def test_all_day_backfill_matches_on_a_midnight_gap_day(santiago, monkeypatch):
+    event = {
+        "summary": "Event with Contact",
+        "description": "Old",
+        "start": {"date": "2026-09-06"},
+        "created": "2026-09-01T12:00:00Z",
+    }
+    _setup_backfill(
+        monkeypatch,
+        event,
+        [_calendar_action(date="2026-09-06"), _calendar_action(date="2026-09-07")],
+    )
+    patched = []
+    monkeypatch.setattr(
+        action_plan_changes,
+        "_patch_event_description",
+        lambda event_id, _description: patched.append(event_id) or True,
+    )
+
+    assert action_scanner.backfill_event("event-id") == 0
+    assert patched == ["event-id"]

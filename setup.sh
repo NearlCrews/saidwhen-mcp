@@ -171,17 +171,25 @@ echo "Dependencies installed."
 
 # config.py is the single source of truth for the location: an explicit
 # IMSG_DATA_DIR, else ~/Library/Application Support/saidwhen.
-DATA_DIR_PATH="$("$VENV_PY" -c 'import config; print(config.DATA_DIR)')"
+DATA_DIR_PATH="$("$VENV_PY" -c 'from saidwhen import config; print(config.DATA_DIR)')"
 case "$DATA_DIR_PATH" in
     /*) ;;
     *) echo "Error: could not resolve the data directory." >&2; exit 1 ;;
 esac
-if [ -L "$DATA_DIR_PATH" ] || [ -L "$DATA_DIR_PATH/lancedb" ]; then
+# shellcheck source=scripts/private-log.sh
+. "$SCRIPT_DIR/scripts/private-log.sh"
+# Called bare, not inside "if": a tested call would switch off errexit within
+# the function and let it create the directory after a failed symlink check.
+ensure_owned_directory "$DATA_DIR_PATH"
+# The vector store is not created here. saidwhen-sync creates it on the first
+# opt-in semantic run; an empty folder would make a local-only install look
+# like it holds vectors to maintain. An existing store is only re-hardened.
+if [ -L "$DATA_DIR_PATH/lancedb" ]; then
     echo "Error: refusing symlinked private data directory." >&2
     exit 1
+elif [ -d "$DATA_DIR_PATH/lancedb" ]; then
+    chmod 700 "$DATA_DIR_PATH/lancedb"
 fi
-mkdir -p "$DATA_DIR_PATH/lancedb"
-chmod 700 "$DATA_DIR_PATH" "$DATA_DIR_PATH/lancedb"
 
 # Exclude from Time Machine (and honored by some cloud-backup tools).
 if command -v tmutil >/dev/null 2>&1; then

@@ -755,6 +755,20 @@ def parse_calendar_date(value: str) -> date:
     return datetime.strptime(value, "%Y-%m-%d").date()  # noqa: DTZ007  # calendar date
 
 
+def is_iso_calendar_date(value: str) -> bool:
+    """Return whether ``value`` is an ISO 8601 date with no time of day.
+
+    ``datetime.fromisoformat`` reads such a value as midnight, which hides
+    that it names a whole day. This accepts what ``date.fromisoformat``
+    does: ``YYYY-MM-DD``, the compact ``YYYYMMDD``, and ISO week dates.
+    """
+    try:
+        date.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
+
+
 def parse_naive_datetime(value: str, fmt: str = "%Y-%m-%d %H:%M") -> datetime:
     """Parse wall-clock text into a naive datetime for :func:`localize_wall_time`.
 
@@ -1165,7 +1179,7 @@ def harden_umask() -> None:
     """Set umask to 0077 so any file we create is owner-only by default.
 
     Call at the top of long-running entry points (sync, mcp_server,
-    action_scanner). Idempotent; safe to call more than once.
+    actions.scanner). Idempotent; safe to call more than once.
     """
     try:
         os.umask(0o077)

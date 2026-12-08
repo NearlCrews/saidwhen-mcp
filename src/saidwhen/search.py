@@ -61,6 +61,7 @@ MAX_CONTACT_LEN = 320
 MAX_DATE_LEN = 100
 MAX_UNREPLIED_DAYS = 3_650
 _MAX_SEARCH_FETCH = 101  # MCP requests one sentinel row beyond its max page of 100.
+_MAX_CLI_LIMIT = 100  # The documented ``saidwhen-search --limit`` ceiling.
 # Local search can page farther than semantic search, which stops at
 # ``MAX_SEMANTIC_OFFSET``.
 MAX_OFFSET = 100_000
@@ -84,8 +85,18 @@ _MAX_RESULT_TEXT_CHARS = 16_000
 
 
 def _relative_time(unix_ts: float) -> str:
+    """Describe a timestamp relative to now, such as ``3h ago`` or ``in 2d``.
+
+    A value no calendar can represent (a missing date, NaN, or an out-of-range
+    year left by an earlier version) returns
+    :data:`config.INVALID_TIMESTAMP_TEXT`, as :func:`config.format_ts` does,
+    so one bad row cannot fail a whole result page.
+    """
     now = datetime.now(tz=UTC)
-    dt = datetime.fromtimestamp(unix_ts, tz=UTC)
+    try:
+        dt = datetime.fromtimestamp(unix_ts, tz=UTC)
+    except (OverflowError, OSError, ValueError, TypeError):
+        return config.INVALID_TIMESTAMP_TEXT
     delta = now - dt
 
     seconds = delta.total_seconds()
@@ -435,7 +446,13 @@ def _counted_relative_date(low: str, now: datetime) -> float | None:
 
 
 def _absolute_date(raw: str) -> float:
-    """Parse YYYY-MM-DD or an ISO 8601 timestamp (optional Z / offset)."""
+    """Parse YYYY-MM-DD or an ISO 8601 timestamp (optional Z / offset).
+
+    Every spelling of a date without a time (``2026-03-08``, ``2026-3-8``,
+    ``20260308``) names a day, so it resolves through
+    :func:`config.start_of_local_day`. Only a value that states a time is
+    held to that exact wall-clock instant.
+    """
     # ISO 8601 with optional Z / offset (3.11+ accepts 'Z').
     try:
         parsed_iso: datetime | None = datetime.fromisoformat(raw)
@@ -443,7 +460,7 @@ def _absolute_date(raw: str) -> float:
         parsed_iso = None
     if parsed_iso is not None:
         try:
-            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw):
+            if config.is_iso_calendar_date(raw):
                 parsed_iso = config.start_of_local_day(parsed_iso.date())
             else:
                 parsed_iso = config.localize_wall_time(parsed_iso)
@@ -460,6 +477,9 @@ def _absolute_date(raw: str) -> float:
         except ValueError:
             continue
         try:
+            if fmt == "%Y-%m-%d":
+                # Single-digit months and days, which ISO parsing refuses.
+                return config.start_of_local_day(parsed.date()).timestamp()
             return config.localize_wall_time(parsed).timestamp()
         except OverflowError as e:
             raise ValueError("Cannot parse date") from e
@@ -843,7 +863,10 @@ def _search_hybrid(
     both lists keeps its vector row, ties keep first-seen order, and the
     fused list is cut to ``fetch_limit``.
     """
-    vector_query = table.search(vec).select([*_LANCE_RESULT_COLUMNS, "_distance"])
+    # The same metric as ``_search_vector``, so both modes rank vectors alike.
+    vector_query = (
+        table.search(vec).distance_type("cosine").select([*_LANCE_RESULT_COLUMNS, "_distance"])
+    )
     text_query = table.search(query, query_type="fts").select([*_LANCE_RESULT_COLUMNS, "_score"])
     scores: dict[str, float] = {}
     first_seen: dict[str, dict[Any, Any]] = {}
@@ -1055,8 +1078,14 @@ def _format_lance_results(
     after_ts: float | None = None,
     before_ts: float | None = None,
 ) -> list[dict[str, Any]]:
-    """Render Lance rows with batched chat/contact lookups."""
-    top_results = results[offset : offset + limit]
+    """Render Lance rows with batched chat/contact lookups.
+
+    Rows outside the window are dropped before the page is cut, so a row
+    that slipped past the store's own filter never shortens a page or shifts
+    the offsets of the pages after it.
+    """
+    in_window = [result for result in results if _within_window(result, after_ts, before_ts)]
+    top_results = in_window[offset : offset + limit]
     raw_chat_ids = {
         result.get("chat_id") for result in top_results if result.get("chat_id") not in (None, "")
     }
@@ -1077,8 +1106,6 @@ def _format_lance_results(
     name_cache = _build_name_cache(mirror, chat_participants.values())
     formatted: list[dict[str, Any]] = []
     for result in top_results:
-        if not _within_window(result, after_ts, before_ts):
-            continue
         display_chat_id = result.get("chat_id")
         participants_raw = chat_participants.get(str(display_chat_id), "")
         group_name = chat_names.get(str(display_chat_id), "") if display_chat_id else ""
@@ -1528,18 +1555,22 @@ def get_conversation_page(
         chat_ids = [selected_chat_id]
         selected = {"chat_id": selected_chat_id}
     if not chat_ids:
+        # The same envelope as a page with messages, so callers read one shape.
         return {
             "contact": _matched_contact(identity),
             "count": 0,
             "total_available": 0,
             "has_more": False,
             "next_cursor": None,
+            "order": "newest_to_oldest",
+            "scope": validated_scope,
             "results": [],
         }
 
     window_clauses, window_params = _date_window("m.date_unix", after_ts, before_ts)
-    base_where = [f"m.chat_id IN ({db._sql_placeholders(chat_ids)})", *window_clauses]
-    base_params: list[Any] = [*chat_ids, *window_params]
+    chats_sql, chat_params = db.sql_in_list(chat_ids)
+    base_where = [f"m.chat_id IN {chats_sql}", *window_clauses]
+    base_params: list[Any] = [*chat_params, *window_params]
     if not include_reactions:
         base_where.append(message_types.non_tapback_sql("m"))
 
@@ -1638,12 +1669,13 @@ def conversation_stats(
             "scope": validated_scope,
         }
     window_clauses, window_params = _date_window("date_unix", after_ts, before_ts)
+    chats_sql, chat_params = db.sql_in_list(chat_ids)
     where = [
-        f"chat_id IN ({db._sql_placeholders(chat_ids)})",
+        f"chat_id IN {chats_sql}",
         message_types.non_tapback_sql(),
         *window_clauses,
     ]
-    params: list[Any] = [*chat_ids, *window_params]
+    params: list[Any] = [*chat_params, *window_params]
     row = mirror.execute(
         f"""
         SELECT COUNT(*) total, SUM(is_from_me) sent,
@@ -1662,8 +1694,14 @@ def conversation_stats(
         "received": row["received"] or 0,
         "active_days": row["active_days"] or 0,
         "average_characters": round(row["average_characters"] or 0, 1),
-        "first_message": config.format_ts(row["first_unix"]) if row["first_unix"] else None,
-        "last_message": config.format_ts(row["last_unix"]) if row["last_unix"] else None,
+        # Null means no message at all. Zero is a stored value (what sync keeps
+        # for a message without a source date) and renders like any other row.
+        "first_message": (
+            config.format_ts(row["first_unix"]) if row["first_unix"] is not None else None
+        ),
+        "last_message": (
+            config.format_ts(row["last_unix"]) if row["last_unix"] is not None else None
+        ),
         "scope": validated_scope,
     }
 
@@ -1799,12 +1837,13 @@ def _raw_conversation_rows(
 ) -> list[sqlite3.Row]:
     """Read authoritative messages for a legacy conversation request."""
     window_clauses, window_params = _date_window("date_unix", after_ts, before_ts)
+    chats_sql, chat_params = db.sql_in_list(chat_ids)
     where = [
-        f"chat_id IN ({db._sql_placeholders(chat_ids)})",
+        f"chat_id IN {chats_sql}",
         message_types.non_tapback_sql(),
         *window_clauses,
     ]
-    params: list[Any] = [*chat_ids, *window_params]
+    params: list[Any] = [*chat_params, *window_params]
     return mirror.execute(
         f"""
         SELECT rowid,substr(sender_handle,1,512) AS sender_handle,
@@ -2255,6 +2294,8 @@ def main() -> int:
     parser.add_argument("--verbose", "-v", action="store_true")
 
     args = parser.parse_args()
+    # ``search_messages`` accepts one row more, the sentinel MCP pages with.
+    args.limit = max(1, min(args.limit, _MAX_CLI_LIMIT))
 
     if args.stats:
         _print_stats()
@@ -2290,5 +2331,25 @@ def main() -> int:
     return int(bool(results and "error" in results[0]))
 
 
+def _entrypoint() -> int:
+    """CLI boundary that avoids dumping paths/upstream payloads in tracebacks."""
+    try:
+        try:
+            return main()
+        except KeyboardInterrupt:
+            print("ERROR: search interrupted.", file=sys.stderr)
+            return 130
+        except Exception as error:  # noqa: BLE001  # CLI boundary; message never leaks private data
+            print(
+                f"ERROR: {type(error).__name__}: search failed. "
+                "Check permissions, configuration, and index status.",
+                file=sys.stderr,
+            )
+            return 1
+    finally:
+        openai_client.close_clients()
+        db.close_conn()
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(_entrypoint())

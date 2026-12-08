@@ -168,7 +168,8 @@ def _action_excerpt_and_backref(trigger_rowid: int | None) -> tuple[str, str]:
     output, so quotes cannot be fabricated. Each component is sanitized
     individually with newlines collapsed, and sender names cannot emit
     ``[``/``]`` — a message body cannot forge an extra excerpt line.
-    A missing trigger row yields empty results, never a failure.
+    A missing trigger row, or one whose date is missing or cannot be
+    represented, yields empty results, never a failure.
     """
     if trigger_rowid is None:
         return "", ""
@@ -179,10 +180,14 @@ def _action_excerpt_and_backref(trigger_rowid: int | None) -> tuple[str, str]:
         "FROM messages WHERE rowid=?",
         (trigger_rowid,),
     ).fetchone()
-    if trigger is None or trigger["chat_id"] is None:
+    if trigger is None or trigger["chat_id"] is None or trigger["date_unix"] is None:
         return "", ""
-    trigger_ts = float(trigger["date_unix"])
-    stamp = datetime.fromtimestamp(trigger_ts, config.TZ).strftime("%Y-%m-%d %H:%M")
+    try:
+        trigger_ts = float(trigger["date_unix"])
+        stamp = datetime.fromtimestamp(trigger_ts, config.TZ).strftime("%Y-%m-%d %H:%M")
+    except (OverflowError, OSError, ValueError, TypeError):
+        # A row mirrored by an earlier version with a date no calendar holds.
+        return "", ""
     if config.ACTION_EXCERPT_MAX_MESSAGES <= 0:
         return "", f"From iMessage conversation on {stamp}."
 

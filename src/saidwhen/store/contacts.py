@@ -20,7 +20,6 @@ from saidwhen.store import message_types
 from saidwhen.store.db import (
     ALIAS_SOURCE_RANK_SQL,
     PHONE_MIN_DIGITS,
-    _sql_placeholders,
     address_key,
     chat_participant_count_sql,
     fold_name,
@@ -29,6 +28,7 @@ from saidwhen.store.db import (
     named_contact_sql,
     normalize_phone,
     phone_digits,
+    sql_in_list,
 )
 
 __all__ = [
@@ -390,7 +390,7 @@ def resolve_identity(
         for row in selected
     ]
     grouped = {candidate["identity_key"]: candidate for candidate in candidates}
-    identity_keys = list(grouped)
+    identities_sql, identity_params = sql_in_list(list(grouped))
     # The identities' addresses, selected once; every detail below joins from
     # them through an index instead of evaluating the identity query again.
     selected_cte = f"""
@@ -398,7 +398,7 @@ def resolve_identity(
         selected AS MATERIALIZED (
             SELECT identity_key,address
             FROM contact_identities
-            WHERE identity_key IN ({_sql_placeholders(identity_keys)})
+            WHERE identity_key IN {identities_sql}
         )
     """
     totals: dict[tuple[str, str], int] = {}
@@ -429,7 +429,7 @@ def resolve_identity(
         WHERE value_rank <= ?
         ORDER BY field,identity_key,value_rank
         """,
-        (*identity_keys, value_limit),
+        (*identity_params, value_limit),
     ):
         grouped[row["identity_key"]][row["field"]].append(row["value"])
         totals[row["field"], row["identity_key"]] = int(row["total_values"])
@@ -447,7 +447,7 @@ def resolve_identity(
                 JOIN chat_participants cp ON cp.handle=s.address AND {_SOLO_CHAT_SQL}
                 GROUP BY s.identity_key
                 """,
-                identity_keys,
+                identity_params,
             )
         }
         for row in selected:

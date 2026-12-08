@@ -15,7 +15,7 @@ import pytest
 
 from saidwhen import config, sync
 from saidwhen.store import db
-from tests._helpers import FakeLanceTable, mirror_message
+from tests._helpers import FakeLanceTable, make_lance_store, mirror_message
 
 _DAY = 86_400.0
 
@@ -64,7 +64,7 @@ def _refuse(name: str):
 
 def test_source_deletion_keeps_unchanged_vectors(mirror, archive, monkeypatch):
     monkeypatch.setattr(config, "ENABLE_SEMANTIC_INDEX", True)
-    config.LANCEDB_DIR.mkdir(parents=True)
+    make_lance_store()
     table = FakeLanceTable(list(archive.values()))
     monkeypatch.setattr(sync, "get_lance_table", lambda: table)
     # Wiping or recreating the store, or embedding, would re-upload text.
@@ -99,7 +99,7 @@ def test_source_deletion_keeps_unchanged_vectors(mirror, archive, monkeypatch):
 
 def test_deletion_outside_any_chunk_reopens_the_gate_without_reset(mirror, archive, monkeypatch):
     monkeypatch.setattr(config, "ENABLE_SEMANTIC_INDEX", True)
-    config.LANCEDB_DIR.mkdir(parents=True)
+    make_lance_store()
     table = FakeLanceTable(list(archive.values()))
     monkeypatch.setattr(sync, "get_lance_table", lambda: table)
     monkeypatch.setattr(sync, "get_lance_db", _refuse("semantic index reset"))

@@ -137,6 +137,8 @@ def test_search_hybrid_runs_vector_and_text_queries_with_explicit_scores():
     assert vector_call["args"] == ([0.1, 0.2],)
     assert vector_call["kwargs"] == {}
     assert vector_call["select"] == [*search._LANCE_RESULT_COLUMNS, "_distance"]
+    assert vector_call["distance_type"] == "cosine"
+    assert "distance_type" not in text_call
     assert text_call["args"] == ("dinner",)
     assert text_call["kwargs"] == {"query_type": "fts"}
     assert text_call["select"] == [*search._LANCE_RESULT_COLUMNS, "_score"]
@@ -223,6 +225,41 @@ def test_real_lancedb_queries_name_their_score_columns(tmp_path, capfd):
     assert hybrid_rows[0]["chunk_id"] == "chunk-0"
     assert hybrid_rows[0]["_relevance_score"] == pytest.approx(search._RRF_MAX_SCORE)
     assert len(search._validate_lance_results(hybrid_rows)) == 3
+
+
+def test_hybrid_ranks_vectors_by_cosine_like_semantic_mode(tmp_path):
+    """Vectors that are not unit length order differently under L2 and cosine."""
+    lancedb = pytest.importorskip("lancedb")
+    from lancedb.index import FTS
+
+    def row(name: str, vector: list[float]) -> dict:
+        return {
+            "chunk_id": name,
+            "chat_id": "1",
+            "start_date_unix": 1_000.0,
+            "end_date_unix": 1_001.0,
+            "text": f"unrelated words {name}",
+            "vector": vector,
+        }
+
+    table = lancedb.connect(str(tmp_path / "lance")).create_table(
+        "messages",
+        data=[
+            # Same direction as the query but far away: best by cosine, worst by L2.
+            row("aligned-far", [10.0, 0.0]),
+            row("near-askew", [0.9, 0.5]),
+            row("orthogonal", [0.0, 0.2]),
+        ],
+    )
+    table.create_index("text", config=FTS())
+    cosine_order = ["aligned-far", "near-askew", "orthogonal"]
+
+    vector_rows = search._search_vector(table, [1.0, 0.0], None, 3)
+    # The text query matches nothing, so the fused order is the vector order.
+    hybrid_rows = search._search_hybrid(table, "zebra", [1.0, 0.0], None, 3)
+
+    assert [r["chunk_id"] for r in vector_rows] == cosine_order
+    assert [r["chunk_id"] for r in hybrid_rows] == cosine_order
 
 
 @pytest.mark.parametrize("error", [ValueError("unsupported"), RuntimeError("failed")])

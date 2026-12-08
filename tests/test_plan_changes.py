@@ -958,3 +958,63 @@ def test_new_and_rescheduled_calendar_events_still_require_a_date(change_type):
         )
         is None
     )
+
+
+def _change_row(conn: sqlite3.Connection, key: str = "kc") -> sqlite3.Row:
+    return conn.execute(
+        "SELECT status, change_target_id, review_reason FROM action_log WHERE candidate_key=?",
+        (key,),
+    ).fetchone()
+
+
+def test_failed_finalize_rolls_back_before_parking_for_review(mirror, monkeypatch, capsys):
+    """The review marker commits; it must not commit half of the failed completion."""
+    monkeypatch.setattr(config, "PLAN_CHANGES_ENABLED", True)
+    _seed_target(mirror)
+    captured = _fake_calendar(monkeypatch, summary="[imsg from Casey Example] Dinner")
+    before = _target_payload(mirror, "k1")
+    # The completion's second statement fails after its first has run.
+    mirror.execute(
+        "CREATE TEMP TRIGGER fail_payload_move BEFORE UPDATE OF payload_json ON action_log "
+        "BEGIN SELECT RAISE(ABORT, 'PRIVATE PAYLOAD DETAIL'); END"
+    )
+
+    outcome = action_scanner._apply_plan_change(mirror, _change_action(), "kc", dry_run=False)
+
+    assert outcome == "failed"
+    assert captured["patched"] is not None
+    row = _change_row(mirror)
+    assert row["status"] == "needs_review"
+    assert row["review_reason"] == "PATCH applied; status unsaved"
+    assert row["change_target_id"] is None
+    assert _target_payload(mirror, "k1") == before
+    assert not mirror.in_transaction
+    assert "PRIVATE PAYLOAD DETAIL" not in capsys.readouterr().err
+
+
+def test_finalize_of_a_missing_ledger_row_fails_without_raising(mirror, capsys):
+    _seed_target(mirror)
+
+    assert action_plan_changes._finalize_change_row(mirror, "no-such-key", "imsgk1") is False
+
+    err = capsys.readouterr().err
+    assert "local status could not be saved" in err
+    assert "Could not persist manual-review status" in err
+    assert _change_row(mirror)["status"] == "attempting"
+    assert not mirror.in_transaction
+
+
+def test_finalize_matches_a_candidate_through_its_legacy_alias(mirror):
+    """The same row lookup as every other ledger completion (``_CANDIDATE_MATCH_SQL``)."""
+    _seed_target(mirror)
+    mirror.execute("UPDATE action_log SET candidate_key='legacy-row' WHERE candidate_key='kc'")
+    mirror.execute(
+        "INSERT INTO action_candidate_aliases(candidate_key, fingerprint) VALUES(?, ?)",
+        ("current-key", "kc"),
+    )
+    mirror.commit()
+
+    assert action_plan_changes._finalize_change_row(mirror, "current-key", "imsgk1") is True
+
+    row = _change_row(mirror, "legacy-row")
+    assert (row["status"], row["change_target_id"]) == ("created", "imsgk1")

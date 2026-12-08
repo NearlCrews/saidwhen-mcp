@@ -119,6 +119,21 @@ def get_integration_state_dict(conn: sqlite3.Connection, key: str) -> dict[str, 
     return state if isinstance(state, dict) else {}
 
 
+def _local_date(value: Any) -> str | None:
+    """Return the configured-zone calendar date of a Unix timestamp (SQL ``LOCAL_DATE``).
+
+    NULL, and a value no calendar can represent (NaN, an infinity, a
+    non-number, or an out-of-range year left by an earlier version), is NULL,
+    so an aggregate skips the row instead of failing the whole statement.
+    """
+    if value is None:
+        return None
+    try:
+        return _datetime.fromtimestamp(float(value), tz=config.TZ).date().isoformat()
+    except (OverflowError, OSError, ValueError, TypeError):
+        return None
+
+
 def get_conn(db_path: Path | None = None) -> sqlite3.Connection:
     """Return a connection to the mirror database, creating tables if needed.
 
@@ -195,16 +210,7 @@ def get_conn(db_path: Path | None = None) -> sqlite3.Connection:
             lambda value: fold_name(str(value)) if value is not None else "",
             deterministic=True,
         )
-        conn.create_function(
-            "LOCAL_DATE",
-            1,
-            lambda value: (
-                _datetime.fromtimestamp(float(value), tz=config.TZ).date().isoformat()
-                if value is not None
-                else None
-            ),
-            deterministic=True,
-        )
+        conn.create_function("LOCAL_DATE", 1, _local_date, deterministic=True)
         # Refuse a mirror created by newer code before journal-mode changes or
         # any schema-ensuring DDL can mutate it.
         current_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
@@ -428,6 +434,26 @@ def batched(items: list[_T], size: int | None = None) -> Iterator[list[_T]]:
 def _sql_placeholders(seq: Collection[object]) -> str:
     """Return ``?,?,?`` placeholders for use in ``WHERE x IN (...)`` clauses."""
     return ",".join("?" for _ in seq)
+
+
+# Longest value list bound one ``?`` per value. It stays under SQLite's
+# historical 999-variable default with room for a statement's other parameters.
+MAX_INLINE_IN_VALUES = 500
+
+
+def sql_in_list(values: Sequence[int | str]) -> tuple[str, list[Any]]:
+    """Return the right-hand side of an ``IN`` test and its bound parameters.
+
+    For a statement that cannot be split into batches (one ``ORDER BY`` /
+    ``LIMIT`` or aggregate over every value). A short list binds one ``?``
+    per value, as before. A longer one is bound as a single JSON array read
+    through ``json_each``, so the number of values can never exceed the
+    library's bound-variable limit. Values are always bound, never
+    interpolated.
+    """
+    if len(values) <= MAX_INLINE_IN_VALUES:
+        return f"({_sql_placeholders(values)})", list(values)
+    return "(SELECT value FROM json_each(?))", [_json.dumps(list(values))]
 
 
 def like_escape(s: str) -> str:
@@ -1358,15 +1384,18 @@ def fts_check_age(conn: sqlite3.Connection) -> float | None:
     return _time.time() - checked_unix
 
 
-def rebuild_fts(conn: sqlite3.Connection) -> None:
+def rebuild_fts(conn: sqlite3.Connection, *, commit: bool = True) -> None:
     """Rebuild the FTS5 index from scratch. Raises on failure.
 
     An index just built from the messages matches them, so the check is
     recorded with it and the next sync does not compare the two again.
+    ``commit=False`` leaves the rebuild in the caller's open transaction, to
+    be committed or rolled back with the rest of its work.
     """
     conn.execute("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')")
     record_fts_check(conn)
-    conn.commit()
+    if commit:
+        conn.commit()
 
 
 MESSAGE_COLUMNS = (
@@ -3179,6 +3208,8 @@ def refresh_contact_names(
         if changed_addresses is not None:
             changed_addresses.update(observed_changed_addresses)
         return len(observed_changed_addresses)
-    except Exception:
+    # Any exit, an interrupt included, must release the write lock and leave
+    # nothing for a later commit on this connection to pick up.
+    except BaseException:
         conn.rollback()
         raise

@@ -17,7 +17,7 @@ import pytest
 from saidwhen import config, search, sync
 from saidwhen.store import db
 from tests._chat_db_harness import SAME_BURST_NS, add_messages
-from tests._helpers import FakeLanceTable, pending_vector_deletions
+from tests._helpers import FakeLanceTable, make_lance_store, pending_vector_deletions
 
 
 @pytest.fixture
@@ -27,7 +27,7 @@ def dormant_store(mirror, chat_db, monkeypatch):
     sync.sync()
     mirror.execute("UPDATE chunks SET embedded=1")
     mirror.commit()
-    config.LANCEDB_DIR.mkdir(parents=True)
+    make_lance_store()
     monkeypatch.setattr(config, "ENABLE_SEMANTIC_INDEX", False)
     monkeypatch.setitem(sys.modules, "lancedb", None)
     return {
@@ -224,7 +224,7 @@ def test_failed_purge_compaction_block_survives_routine_rebuilds(mirror, chat_db
     """A compaction failure must still end in a reset, not be relabelled and reopened."""
     add_messages(chat_db, [1, 2, 3])
     sync.sync()
-    config.LANCEDB_DIR.mkdir(parents=True)
+    make_lance_store()
     chunk_ids = [row[0] for row in mirror.execute("SELECT chunk_id FROM chunks")]
     table = FakeLanceTable(chunk_ids)
     monkeypatch.setattr(config, "ENABLE_SEMANTIC_INDEX", True)
@@ -254,7 +254,7 @@ def test_legacy_queue_backed_block_reconciles_instead_of_resetting(
     """Labels older versions wrote while deletions were pending avoid a re-upload."""
     add_messages(chat_db, [1, 2])
     sync.sync()
-    config.LANCEDB_DIR.mkdir(parents=True)
+    make_lance_store()
     monkeypatch.setattr(config, "ENABLE_SEMANTIC_INDEX", True)
     monkeypatch.setattr(sync, "_reset_semantic_index", _refuse)
     sync._set_semantic_index_health(mirror, "blocked", operation)

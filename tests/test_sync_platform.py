@@ -18,6 +18,7 @@ from tests._helpers import (
     build_chunks,
     fetch_handles_direct,
     fetch_messages_direct,
+    make_lance_store,
     mirror_message,
 )
 from tests._provider_contacts import refresh_with
@@ -135,7 +136,7 @@ def test_invalid_purge_date_does_not_echo_argument(capsys):
 @pytest.fixture
 def existing_semantic_store():
     """Model a LanceDB store left on disk, which cleanup must always scrub."""
-    config.LANCEDB_DIR.mkdir(parents=True)
+    make_lance_store()
 
 
 def _message(rowid: int, date_unix: float, text: str) -> dict:

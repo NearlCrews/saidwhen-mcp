@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import sqlite3
 from types import SimpleNamespace
 
 import pytest
@@ -651,6 +652,39 @@ def test_semantic_row_outside_the_window_is_dropped_not_trimmed(mirror):
     assert [row["chunk_id"] for row in unbounded] == ["7_0_straddles", "7_1_inside", "7_2_undated"]
 
 
+def test_rows_outside_the_window_do_not_shorten_or_shift_pages(mirror):
+    """Filtering after the page cut returned short pages and skipped rows."""
+    db.upsert_chat(mirror, 7, "chat", "Chat", "+15551234567")
+    mirror.commit()
+
+    def row(name: str, start: float) -> dict:
+        return {
+            "chunk_id": name,
+            "chat_id": "7",
+            "start_date_unix": start,
+            "end_date_unix": start + 1.0,
+            "text": name,
+        }
+
+    raw = [row("stray-0", 1.0), row("in-0", 11.0), row("stray-1", 2.0), row("in-1", 12.0)]
+    raw += [row("in-2", 13.0), row("in-3", 14.0)]
+
+    def page(offset: int) -> list[str]:
+        formatted = search._format_lance_results(
+            mirror,
+            raw,
+            offset=offset,
+            limit=2,
+            effective_mode="semantic",
+            external_api_used=True,
+            after_ts=10.0,
+            before_ts=20.0,
+        )
+        return [entry["chunk_id"] for entry in formatted]
+
+    assert [page(0), page(2), page(4)] == [["in-0", "in-1"], ["in-2", "in-3"], []]
+
+
 def test_semantic_hit_names_the_participants_of_an_unnamed_chat(mirror):
     db.upsert_chat(mirror, 7, "chat", "", "+15551234567")
     db.upsert_contact(mirror, "+15551234567", "Pat Example", 1)
@@ -945,6 +979,101 @@ def test_cli_returns_success_for_empty_valid_search(monkeypatch, capsys):
 
     assert search.main() == 0
     assert "No results found." in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("argv", "target"),
+    [
+        (["hello"], "search_messages"),
+        (["--conversation", "Sam"], "get_conversation"),
+        (["--contacts"], "list_contacts_page"),
+    ],
+)
+@pytest.mark.parametrize(("requested", "used"), [("200", 100), ("101", 100), ("0", 1), ("-5", 1)])
+def test_cli_limit_is_clamped_to_the_documented_range(monkeypatch, argv, target, requested, used):
+    limits = []
+
+    def record(*_args, limit, **_kwargs):
+        limits.append(limit)
+        return {"results": []} if target == "list_contacts_page" else []
+
+    monkeypatch.setattr(search, target, record)
+    monkeypatch.setattr(search.sys, "argv", ["saidwhen-search", *argv, "--limit", requested])
+
+    assert search.main() == 0
+    assert limits == [used]
+
+
+def test_cli_limit_of_200_returns_at_most_100_results(mirror, monkeypatch, capsys):
+    db.upsert_chat(mirror, 1, "chat", "", "+15551234567")
+    db.upsert_messages(
+        mirror,
+        [
+            {
+                "rowid": rowid,
+                "guid": f"guid-{rowid}",
+                "date_unix": 1_700_000_000.0 + rowid,
+                "sender_handle": "+15551234567",
+                "is_from_me": 0,
+                "text": f"pizza night {rowid}",
+                "chat_id": 1,
+            }
+            for rowid in range(1, 131)
+        ],
+    )
+    mirror.commit()
+    monkeypatch.setattr(
+        search.sys, "argv", ["saidwhen-search", "pizza", "--mode", "local", "-n", "200"]
+    )
+    printed = []
+    monkeypatch.setattr(
+        search, "_print_results", lambda results, **_kwargs: printed.extend(results)
+    )
+
+    assert search.main() == 0
+    assert len(printed) == 100
+
+
+def test_cli_boundary_hides_the_error_and_closes_its_connections(monkeypatch, capsys):
+    closed = []
+
+    def explode(**_kwargs):
+        raise sqlite3.OperationalError("unable to open /Users/private/path/imessages.db")
+
+    monkeypatch.setattr(search, "search_messages", explode)
+    monkeypatch.setattr(search.openai_client, "close_clients", lambda: closed.append("openai"))
+    monkeypatch.setattr(search.db, "close_conn", lambda: closed.append("db"))
+    monkeypatch.setattr(search.sys, "argv", ["saidwhen-search", "hello"])
+
+    assert search._entrypoint() == 1
+
+    captured = capsys.readouterr()
+    assert captured.err == (
+        "ERROR: OperationalError: search failed. "
+        "Check permissions, configuration, and index status.\n"
+    )
+    assert "private" not in captured.out + captured.err
+    assert closed == ["openai", "db"]
+
+
+@pytest.mark.parametrize(
+    ("outcome", "status"), [(KeyboardInterrupt(), 130), ([], 0), ([{"error": "bad"}], 1)]
+)
+def test_cli_boundary_always_closes_its_connections(monkeypatch, capsys, outcome, status):
+    closed = []
+
+    def run(**_kwargs):
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(search, "search_messages", run)
+    monkeypatch.setattr(search.openai_client, "close_clients", lambda: closed.append("openai"))
+    monkeypatch.setattr(search.db, "close_conn", lambda: closed.append("db"))
+    monkeypatch.setattr(search.sys, "argv", ["saidwhen-search", "hello"])
+
+    assert search._entrypoint() == status
+    assert closed == ["openai", "db"]
 
 
 def test_cli_printers_strip_terminal_and_bidi_controls(monkeypatch, capsys):

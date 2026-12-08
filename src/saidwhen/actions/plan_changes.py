@@ -45,9 +45,11 @@ from saidwhen.actions.extraction import (
     extract_actions,
 )
 from saidwhen.actions.ledger import (
+    _CANDIDATE_MATCH_SQL,
     _MAX_EXTERNAL_ID_CHARS,
     _MAX_LEDGER_KEY_CHARS,
     _MAX_PERSISTED_ACTION_JSON_CHARS,
+    _candidate_match_params,
     _mark_action_dismissed,
     _mark_action_needs_review,
     _message_origin,
@@ -392,14 +394,16 @@ def _finalize_change_row(
     event's current schedule.
     """
     try:
-        conn.execute(
-            """
+        cursor = conn.execute(
+            f"""
             UPDATE action_log
             SET status = 'created', change_target_id = ?, updated_unix = ?
-            WHERE candidate_key = ? OR fingerprint = ?
+            WHERE {_CANDIDATE_MATCH_SQL}
             """,
-            (target_event_id, time.time(), fingerprint, fingerprint),
+            (target_event_id, time.time(), *_candidate_match_params(fingerprint)),
         )
+        if cursor.rowcount != 1:
+            raise RuntimeError("plan-change completion record was not found")
         if rescheduled is not None and target_candidate_key is not None:
             target = conn.execute(
                 "SELECT substr(payload_json,1,?) AS payload_json FROM action_log "
@@ -417,13 +421,23 @@ def _finalize_change_row(
                     (refreshed, target_candidate_key),
                 )
         conn.commit()
-    except sqlite3.Error as e:
+    except (sqlite3.Error, RuntimeError) as e:
+        # Undo the half-applied completion first: the review marker below
+        # commits, and must not carry a target ID or a moved schedule with it.
+        conn.rollback()
         print(
             f"  PATCH completed but its local status could not be saved "
             f"({_safe_extraction_error(e)})",
             file=sys.stderr,
         )
-        _mark_action_needs_review(conn, fingerprint, reason="PATCH applied; status unsaved")
+        try:
+            _mark_action_needs_review(conn, fingerprint, reason="PATCH applied; status unsaved")
+        except (sqlite3.Error, RuntimeError) as review_error:
+            print(
+                f"  Could not persist manual-review status "
+                f"({_safe_extraction_error(review_error)})",
+                file=sys.stderr,
+            )
         return False
     return True
 
@@ -662,8 +676,15 @@ def _calendar_source_contact(event: Mapping[str, Any]) -> str | None:
 
 
 def _parse_local_datetime(value: str) -> datetime:
-    """Parse ISO date/date-time and normalize it into the configured zone."""
+    """Parse ISO date/date-time and normalize it into the configured zone.
+
+    A date without a time (an all-day event's ``start.date``, an all-day
+    action's ``date``) is the earliest real instant of that local day, so a
+    zone that changes its clocks at midnight still has one.
+    """
     parsed = datetime.fromisoformat(value)
+    if config.is_iso_calendar_date(value):
+        return config.start_of_local_day(parsed.date())
     return config.localize_wall_time(parsed)
 
 
@@ -706,10 +727,11 @@ def _direct_chats_for_addresses(
     chat_ids = db.chats_with_handles(conn, list(addresses), scope="direct")
     if not chat_ids:
         return []
+    chats_sql, chat_params = db.sql_in_list(chat_ids)
     return conn.execute(
         "SELECT chat_id, display_name AS chat_name FROM chats "
-        f"WHERE chat_id IN ({db._sql_placeholders(chat_ids)}) ORDER BY chat_id LIMIT 2",
-        chat_ids,
+        f"WHERE chat_id IN {chats_sql} ORDER BY chat_id LIMIT 2",
+        chat_params,
     ).fetchall()
 
 
@@ -771,7 +793,9 @@ def _fetch_messages_around(
 
     Incoming messages remain eligible triggers; outgoing messages are marked
     as context by :func:`bursts.row_to_message_dict`. The deterministic
-    nearest :data:`config.ACTION_CONTEXT_MAX_MESSAGES` are retained.
+    nearest :data:`config.ACTION_CONTEXT_MAX_MESSAGES` are retained. Unsent
+    messages and tapbacks are neither triggers nor context
+    (:data:`bursts.CONVERSATION_TEXT_FILTER_SQL`), matching the live scan.
     """
     if isinstance(around_ts, bool):
         raise ValueError("around_ts must be a finite number")
@@ -799,6 +823,9 @@ def _fetch_messages_around(
               AND m.text != ''
               AND m.date_unix >= ?
               AND m.date_unix <= ?
+              AND """
+            + bursts.CONVERSATION_TEXT_FILTER_SQL
+            + """
             ORDER BY ABS(m.date_unix - ?) ASC,
                      m.date_unix ASC, m.rowid ASC
             LIMIT ?

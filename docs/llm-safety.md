@@ -191,8 +191,12 @@ Untrusted text stays data on the way out:
   fenced input is candidate titles and dates and whose only accepted output
   is an index into the code-built candidate list. Ambiguous cancellations
   always park for review without a model call;
-- an uncertain Reminder outcome goes to manual review, because a CLI timeout
-  cannot prove whether iCloud accepted the write.
+- an uncertain Reminder outcome is never repeated blindly, because a failed
+  or interrupted write cannot prove whether Reminders accepted it. The
+  scanner asks Reminders whether the reminder exists: one that is found is
+  recorded as written, one that is confirmed absent is written (once more,
+  after a reported failure), and a second failure or no answer goes to
+  manual review ([actions](actions.md#reviewing-uncertain-items)).
 
 ## Contributor checklist
 

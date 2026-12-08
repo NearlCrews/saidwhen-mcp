@@ -167,3 +167,32 @@ def test_tool_schema_bounds_chat_id():
     assert integer["minimum"] == 1
     assert integer["maximum"] == mcp_server.MAX_CHAT_ID
     assert "search_messages" in schema["description"]
+
+
+@pytest.mark.parametrize("scope", ["direct", "groups", "all"])
+def test_contact_without_chats_gets_the_same_envelope_as_one_with_messages(mirror, scope):
+    """The empty page left out ``order`` and ``scope``."""
+    db.upsert_contact(mirror, ALICE, "Alice Example", 1)
+    db.upsert_contact(mirror, BRAM, "Bram Example", 2)
+    db.upsert_chat(mirror, 1, "direct-bram", "", BRAM)
+    db.upsert_chat(mirror, 2, "group-bram", "Trip", f"{BRAM},+15550000009")
+    db.upsert_messages(
+        mirror,
+        [
+            mirror_message(1, "hello", chat_id=1, sender_handle=BRAM),
+            mirror_message(2, "hello all", chat_id=2, sender_handle=BRAM),
+        ],
+    )
+    mirror.commit()
+
+    empty = search.get_conversation_page("Alice Example", scope=scope)
+    filled = search.get_conversation_page("Bram Example", scope=scope)
+
+    assert filled["count"] >= 1
+    assert (empty["count"], empty["results"], empty["next_cursor"]) == (0, [], None)
+    assert empty["order"] == filled["order"] == "newest_to_oldest"
+    assert empty["scope"] == filled["scope"] == scope
+    assert set(empty) == set(filled)
+
+    tool = mcp_server.tool_get_conversation(contact="Alice Example", scope=scope)
+    assert (tool["count"], tool["order"], tool["scope"]) == (0, "newest_to_oldest", scope)

@@ -22,6 +22,7 @@ import math
 import os
 import re
 import sqlite3
+import stat
 import sys
 import tempfile
 import time
@@ -1173,8 +1174,23 @@ def _semantic_store_absent() -> bool:
     a store. Maintenance then has nothing to delete and must neither import
     LanceDB (no macOS x86_64 wheel) nor create an empty store. A store left
     behind by an earlier opt-in is still scrubbed.
+
+    An empty directory holds no table, so it counts as absent: earlier
+    versions of ``setup.sh`` created one on every install. Anything else at
+    the path (a symlink, a file, a non-empty or unreadable directory) is
+    treated as a store, so maintenance still reaches it or refuses it.
     """
-    return not config.ENABLE_SEMANTIC_INDEX and not os.path.lexists(config.LANCEDB_DIR)
+    if config.ENABLE_SEMANTIC_INDEX:
+        return False
+    try:
+        if not stat.S_ISDIR(os.lstat(config.LANCEDB_DIR).st_mode):
+            return False
+        with os.scandir(config.LANCEDB_DIR) as entries:
+            return next(entries, None) is None
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
 
 
 def get_lance_db() -> DBConnection:
@@ -3310,7 +3326,9 @@ def rebuild_local_index(*, allow_history_loss: bool = False) -> tuple[int, int]:
                 mirror,
                 _chat_chunk_stream(mirror, chat_id, address_book),
             )
-        db.rebuild_fts(mirror)
+        # Not committed here: the rebuilt chunks, the index, the queue, and
+        # the record below land together or not at all.
+        db.rebuild_fts(mirror, commit=False)
         db.put_integration_state(
             mirror,
             "local_index_rebuild",

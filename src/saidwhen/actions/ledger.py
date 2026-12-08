@@ -583,7 +583,9 @@ def _reserve_action_batches(
                 )
             snapshot_keys.append((trigger_rowid, keys))
         conn.commit()
-    except (sqlite3.Error, RuntimeError, ValueError):
+    # Any exit, an interrupt included, must release the write lock and leave
+    # nothing for a later commit on this connection to pick up.
+    except BaseException:
         conn.rollback()
         raise
 
@@ -678,7 +680,9 @@ def _park_unextracted_triggers(
             )
             parked.append(trigger_rowid)
         conn.commit()
-    except (sqlite3.Error, ValueError):
+    # Any exit, an interrupt included, must release the write lock and leave
+    # nothing for a later commit on this connection to pick up.
+    except BaseException:
         conn.rollback()
         raise
     return parked
@@ -826,7 +830,9 @@ def _invalidate_action_triggers(
             [(rowid,) for rowid in normalized],
         )
         conn.commit()
-    except sqlite3.Error:
+    # Any exit, an interrupt included, must release the write lock and leave
+    # nothing for a later commit on this connection to pick up.
+    except BaseException:
         conn.rollback()
         raise
 

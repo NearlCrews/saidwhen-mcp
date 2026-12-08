@@ -117,3 +117,48 @@ def test_index_status_reports_the_mismatch_until_it_is_repaired(stale_index, mon
     sync._repair_fts_if_stale(stale_index)
 
     assert mcp_server.tool_index_status()["local_search_available"] is True
+
+
+def test_status_never_vouches_for_an_index_it_could_not_open(mirror):
+    """Only a held write lock falls back to the recorded check; a broken index does not."""
+    seed_one_contact_chat(mirror, ["dinner at seven"])
+    db.record_fts_check(mirror)
+    mirror.commit()
+    mirror.execute("DROP TABLE messages_fts")
+    mirror.commit()
+
+    with pytest.raises(sqlite3.OperationalError) as raised:
+        db.fts_index_matches_messages(mirror)
+    assert raised.value.sqlite_errorcode not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+    assert db.fts_check_age(mirror) is not None
+
+    assert mcp_server._fts_matches_messages(mirror) is False
+    assert mcp_server._fts_matches_messages(mirror) is False
+
+
+@pytest.mark.parametrize(
+    ("code", "healthy"),
+    [
+        (sqlite3.SQLITE_BUSY, True),
+        (sqlite3.SQLITE_BUSY_SNAPSHOT, True),
+        (sqlite3.SQLITE_LOCKED, True),
+        (sqlite3.SQLITE_IOERR, False),
+        (sqlite3.SQLITE_IOERR_READ, False),
+        (sqlite3.SQLITE_ERROR, False),
+        (None, False),
+    ],
+)
+def test_only_lock_errors_fall_back_to_the_recorded_check(mirror, monkeypatch, code, healthy):
+    seed_one_contact_chat(mirror, ["dinner at seven"])
+    db.record_fts_check(mirror)
+    mirror.commit()
+
+    def fail(_conn):
+        error = sqlite3.OperationalError("private detail")
+        if code is not None:
+            error.sqlite_errorcode = code
+        raise error
+
+    monkeypatch.setattr(db, "fts_index_matches_messages", fail)
+
+    assert mcp_server._fts_matches_messages(mirror) is healthy

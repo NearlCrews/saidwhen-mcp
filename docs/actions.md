@@ -53,6 +53,8 @@ Each request carries exactly one new incoming message as the trigger, plus
 nearby incoming and outgoing messages from the same chat as context. Besides
 message text it includes chat, contact, and sender labels, timestamps and the
 timezone, and the configured `IMSG_USER_NAME` and `IMSG_KIDS` context.
+Tapbacks and unsent messages are never a trigger and are left out of the
+context, of a backfill's messages, and of the conversation excerpt.
 
 - **Provider.** Extraction calls OpenAI's Responses API directly with
   `OPENAI_API_KEY`; a configured `OPENROUTER_API_KEY` is ignored, and the

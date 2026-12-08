@@ -64,7 +64,7 @@ class _PriorAction:
     trigger_rowid: int
     trigger_unix: float
     external_id: str | None = None
-    # Reference codes in the trigger message; see ``action_text.message_references``.
+    # Reference codes in the trigger message; see ``text.message_references``.
     references: frozenset[str] = frozenset()
 
 

@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from saidwhen import config
-from saidwhen.store import db
+from saidwhen.store import db, message_types
 
 # Burst boundary: gap between adjacent messages >= ``gap_min`` minutes.
 DEFAULT_GAP_MIN: int = 5
@@ -46,6 +46,14 @@ SELECT m.rowid,
 FROM messages m
 LEFT JOIN chats c ON m.chat_id = c.chat_id
 """
+# Rows that are not something a person said: an unsent message (its mirrored
+# text is the ``[unsent]`` placeholder) and a tapback (its mirrored text is a
+# rendered "reacted to" line quoting another message). They stay out of
+# action prompts and out of the excerpts written to Calendar and Reminders.
+# Needs the ``messages`` alias ``m``.
+CONVERSATION_TEXT_FILTER_SQL = (
+    f"COALESCE(m.date_retracted, 0) = 0 AND {message_types.non_tapback_sql('m')}"
+)
 
 
 @dataclass
@@ -60,9 +68,9 @@ class Burst:
             no display name was present on the messages).
         messages: Messages in the burst, sorted ascending by ``date_unix``.
             Each dict has the same shape as
-            :func:`action_scanner.fetch_new_messages` output, optionally with
-            ``is_context`` set (``True`` for messages pulled in via lookback,
-            ``False``/missing for new messages).
+            :func:`saidwhen.actions.extraction.fetch_new_messages` output,
+            optionally with ``is_context`` set (``True`` for messages pulled
+            in via lookback, ``False``/missing for new messages).
         has_new: ``True`` iff at least one message in the burst is new
             (``is_context`` is missing or ``False``). When this is ``False``
             the caller should skip the burst entirely — there is no trigger
@@ -97,8 +105,8 @@ def _is_new(msg: dict[str, Any]) -> bool:
     """Treat a message as *new* unless it's explicitly marked as context.
 
     A missing ``is_context`` key counts as new — that's what
-    :func:`action_scanner.fetch_new_messages` produces today, and we don't
-    want to silently mark the entire iMessage stream as context.
+    :func:`saidwhen.actions.extraction.fetch_new_messages` produces today,
+    and we don't want to silently mark the entire iMessage stream as context.
     """
     return not msg.get("is_context")
 
@@ -272,7 +280,8 @@ def fetch_burst_context(
     Returns conversation messages from ``chat_id`` whose ``date_unix`` falls in
     ``[before_ts - lookback_min*60, before_ts)`` (inclusive lower bound,
     exclusive upper bound). Each returned dict has the same shape as
-    :func:`action_scanner.fetch_new_messages` output, plus ``is_context=True``.
+    :func:`saidwhen.actions.extraction.fetch_new_messages` output, plus
+    ``is_context=True``.
     At most :data:`config.ACTION_CONTEXT_MAX_MESSAGES` nearest preceding
     messages are returned. If older context was omitted, every returned
     message has ``context_truncated=True`` so the prompt cannot mistake the
@@ -286,7 +295,9 @@ def fetch_burst_context(
     including those shorter than ``ACTION_MIN_CHARS``. Context messages exist
     to ground the LLM (an outgoing question or one-word answer can change the
     meaning of a later action), so trigger-message direction and length
-    filters are intentionally not applied here.
+    filters are intentionally not applied here. Unsent messages and tapbacks
+    are left out (:data:`CONVERSATION_TEXT_FILTER_SQL`), as they are for
+    triggers.
     """
     if chat_id is None:
         return []
@@ -305,6 +316,9 @@ def fetch_burst_context(
               AND m.text != ''
               AND m.date_unix >= ?
               AND m.date_unix < ?
+              AND """
+            + CONVERSATION_TEXT_FILTER_SQL
+            + """
             ORDER BY m.date_unix DESC, m.rowid DESC
             LIMIT ?
             """,

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 
-from saidwhen import mcp_server, search
+from saidwhen import config, mcp_server, search
 from saidwhen.store import db
 from tests._helpers import mirror_message
 
@@ -27,14 +27,18 @@ def test_arithmetic_overflow_in_a_backend_is_a_static_error(monkeypatch):
     assert private_detail not in json.dumps(result)
 
 
-def test_corrupt_message_timestamp_does_not_escape_the_search_tool(mirror):
+def test_corrupt_message_timestamp_does_not_fail_the_search_tool(mirror):
+    """One unrepresentable date costs that row its date text, not the whole call."""
     db.upsert_chat(mirror, 1, "sam-chat", "", "+15551234567")
     db.upsert_messages(mirror, [mirror_message(1, "dinner friday", date_unix=1e30)])
     mirror.commit()
 
     result = mcp_server.tool_search_messages(query="dinner")
 
-    assert result["error"]["code"] == "search_failed"
+    assert "error" not in result
+    [row] = result["results"]
+    assert row["relative_time"] == config.INVALID_TIMESTAMP_TEXT
+    assert row["start_date"] == config.INVALID_TIMESTAMP_TEXT
 
 
 # ---------------------------------------------------------------------------

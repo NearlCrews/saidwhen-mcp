@@ -9,8 +9,8 @@ invocation.
 
 This module is the CLI entry point: scanner state and watermarks, the shared
 run lock, review commands, and the delivery loop that joins the ledger
-(``action_ledger``), extraction (``action_extraction``), sinks
-(``action_delivery``), and plan changes (``action_plan_changes``).
+(``ledger``), extraction (``extraction``), sinks (``delivery``), and plan
+changes (``plan_changes``).
 
 Usage:
     .venv/bin/saidwhen-actions --lookback 2 --dry-run
@@ -120,10 +120,11 @@ from saidwhen.actions.text import (
 from saidwhen.integrations import google_api, openai_client
 from saidwhen.store import db
 
-# Names that tests and in-process callers address through ``action_scanner``
-# but that now live in the modules above. Keep them resolving here; code in
-# this module that calls them also resolves them from this namespace, so a
-# monkeypatch on ``action_scanner`` still intercepts those calls.
+# Names that tests and in-process callers address through this module
+# (``saidwhen.actions.scanner``) but that live in the modules above. Keep
+# them resolving here; code in this module that calls them also resolves them
+# from this namespace, so a monkeypatch on this module still intercepts those
+# calls.
 __all__ = [
     "ACTION_MAX_OUTPUT_TOKENS",
     "_MAX_PERSISTED_ACTION_JSON_CHARS",
@@ -1199,7 +1200,7 @@ def main() -> int:
         _lock = _acquire_run_lock()
     except _RunLockBusyError:
         print(
-            "Another sync or action_scanner run is in progress; no work was performed.",
+            "Another sync or saidwhen-actions run is in progress; no work was performed.",
             file=sys.stderr,
         )
         return _busy_lock_exit_code(args)
