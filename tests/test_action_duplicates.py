@@ -13,6 +13,8 @@ from saidwhen.store import db
 from tests._helpers import ACTION_TS as _TS
 from tests._helpers import mirror_message, ready_text, reserve_candidate
 
+pytestmark = pytest.mark.usefixtures("no_date_has_passed")
+
 _DAY = 86_400.0
 
 

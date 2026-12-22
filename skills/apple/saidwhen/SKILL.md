@@ -114,7 +114,9 @@ read the full transcript from a scratch working copy, and delete that copy after
   check `index_status` before saying the texts do not exist. The archive
   covers only `oldest_message` to `newest_message`; if the question is
   outside that range, if `sync_age_seconds` is large, or if `healthy` is
-  false, tell the user the archive may not have it. `index_status` answers
+  false, tell the user the archive may not have it. A large
+  `action_scan_lag_seconds` is different: the messages are in the archive, but
+  calendar events and reminders made from them are late. `index_status` answers
   at once even while a sync is running; it then reports the index check from
   that sync's last run. Report problems; do not try to repair anything.
 - Attachments appear as markers such as `[image]` or `[video]` and in

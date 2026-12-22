@@ -16,6 +16,8 @@ from saidwhen.integrations import bounded_subprocess
 from saidwhen.store import db
 from tests._helpers import ACTION_TS, make_action, mirror_message
 
+pytestmark = pytest.mark.usefixtures("no_date_has_passed")
+
 # The suite replaces the probe with a stub that always succeeds; keep the real one.
 _reminders_scriptable = action_delivery._reminders_scriptable
 

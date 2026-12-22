@@ -297,14 +297,71 @@ def test_a_queued_row_without_a_snapshot_is_parked(mirror, monkeypatch):
     assert "no record of when it was queued" in row["review_reason"]
 
 
-def test_a_new_action_dated_yesterday_is_still_written_on_its_first_run(mirror, monkeypatch):
-    """The limits cover the queue; a first delivery is judged by the model alone."""
-    _message(mirror, 1, "We had dinner yesterday")
-    _provider(monkeypatch, {1: [_event("Dinner", -1)]})
+@pytest.mark.parametrize(
+    ("offset_days", "status"),
+    [(-1, "needs_review"), (0, "created")],
+    ids=["yesterday", "today"],
+)
+def test_a_new_action_whose_date_passed_is_parked_not_written(
+    mirror, monkeypatch, offset_days, status
+):
+    """A scan that is days behind finds plans that are already over."""
+    _message(mirror, 1, "Dinner tomorrow at 7?")
+    _provider(monkeypatch, {1: [_event("Dinner", offset_days)]})
     written = _writes(monkeypatch)
 
     assert action_scanner.main() == 0
+
+    row = mirror.execute("SELECT status, review_reason FROM action_log").fetchone()
+    assert row["status"] == status
+    assert written == (["Dinner"] if status == "created" else [])
+    if status == "needs_review":
+        assert row["review_reason"] == (
+            "its date had passed before the scan reached it; it was never written"
+        )
+    assert action_scanner.load_state()["last_rowid"] == 1
+
+
+def test_a_past_action_does_not_stop_the_others_from_the_same_message(mirror, monkeypatch):
+    _message(mirror, 1, "Dinner tomorrow, brunch next week")
+    _provider(monkeypatch, {1: [_event("Dinner", -2), _event("Brunch", 5)]})
+    written = _writes(monkeypatch)
+
+    assert action_scanner.main() == 0
+    assert written == ["Brunch"]
+
+
+def test_a_past_repeat_of_a_written_action_is_dismissed_not_parked(mirror, monkeypatch, clock):
+    """Nobody has to review a repeat of something that was written in time."""
+    _message(mirror, 1, "Dinner on Saturday at 7?")
+    _provider(monkeypatch, {1: [_event("Dinner", 3)]})
+    written = _writes(monkeypatch)
+    assert action_scanner.main() == 0
+
+    _message(mirror, 2, "Dinner on Saturday at 7, see you there")
+    _provider(monkeypatch, {2: [_event("Dinner", 3)]})
+    clock.now = _NOW + 5 * _DAY
+    assert action_scanner.main() == 0
+
     assert written == ["Dinner"]
+    statuses = [row[0] for row in mirror.execute("SELECT status FROM action_log ORDER BY rowid")]
+    assert statuses == ["created", "dismissed"]
+
+
+def test_dry_run_says_a_past_action_would_be_parked(mirror, monkeypatch, capsys):
+    _message(mirror, 1, "Dinner tomorrow at 7?")
+    _provider(monkeypatch, {1: [_event("Dinner", -1)]})
+    written = _writes(monkeypatch)
+    monkeypatch.setattr("sys.argv", ["saidwhen-actions", "--dry-run"])
+
+    assert action_scanner.main() == 0
+
+    out = capsys.readouterr().out
+    assert "[DRY RUN] Would park for review" in out
+    assert "its date had passed before the scan reached it" in out
+    assert "Would create 0/1 items." in out
+    assert written == []
+    assert mirror.execute("SELECT COUNT(*) FROM action_log").fetchone()[0] == 0
 
 
 def test_one_stuck_action_does_not_stop_the_others(mirror, monkeypatch, clock):

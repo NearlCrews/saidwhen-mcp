@@ -64,6 +64,7 @@ puts five commands in `.venv/bin`:
 | `actions/delivery.py` | Calendar/Reminders sinks, deterministic event IDs, private origin properties, sanitized titles and budgeted notes | Calendar; Reminders via AppleScript (`remindctl` only for an optional geofence) |
 | `actions/duplicates.py` | Deterministic restatement check: compares a new create candidate with actions already created from the same chat (sink, date/time, title-word overlap) | None |
 | `actions/plan_changes.py` | Ledger-backed correlation of reschedule/relocate/cancel follow-ups, gated PATCHes, description backfill | Calendar; one optional bounded tie-break model call |
+| `actions/backlog.py` | Read-only count of the messages a live scan has yet to read, for `index_status` |
 | `actions/text.py` | Pure text bounding: control-character scrubbing, length budgets, origin tags, HTML escaping, leak-free error rendering | None |
 | `integrations/google_api.py` | Separate least-privilege Contacts and Calendar OAuth stores | Google OAuth/People/Calendar |
 | `integrations/openai_client.py` | Bounded OpenAI SDK 3.x clients and response handling | OpenAI API |

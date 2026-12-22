@@ -24,6 +24,13 @@ All notable changes are documented here. The project follows
   ledger, and later live runs retry it without sending the message to the
   model again. After 7 days, or once its date has passed, it goes to
   `--review-actions` instead of being written.
+- **Late scans.** A newly found item whose date has already passed goes to
+  `--review-actions` instead of being written. A scanner catching up after a
+  break used to add events and reminders for days that were over.
+- **Scanner backlog in `index_status`.** `action_scan_pending_messages` and
+  `action_scan_lag_seconds` show how far the action scanner is behind, and more
+  than a day behind makes `healthy` false. Before, a scanner that was stuck for
+  days still looked healthy.
 - **Plan changes.** A new day alone keeps the event's current time and
   length. A change that names a different plan than the one on record goes to
   review.

@@ -50,6 +50,7 @@ from mcp.types import CallToolResult, InputRequiredResult, TextContent, Tool, To
 from pydantic import Field
 
 from saidwhen import config
+from saidwhen.actions.backlog import ScanBacklog, scan_backlog
 from saidwhen.integrations import openai_client
 from saidwhen.search import (
     MAX_CHAT_ID,
@@ -1784,6 +1785,26 @@ def _fts_matches_messages(mirror: sqlite3.Connection) -> bool:
     return matches
 
 
+# The scanner runs hourly and reads a capped number of messages each time, so a
+# busy day can leave it hours behind. More than a day means it is stuck, or it
+# did not run.
+_ACTION_SCAN_MAX_LAG_SECONDS = 86_400
+
+
+def _action_scan_backlog(mirror: sqlite3.Connection) -> tuple[ScanBacklog | None, bool]:
+    """Return the action scanner's backlog and whether its state is readable.
+
+    The backlog is ``None`` while actions are off or before the first live
+    scan; neither is a fault.
+    """
+    if not config.ACTIONS_ENABLED:
+        return None, True
+    try:
+        return scan_backlog(mirror), True
+    except RuntimeError:
+        return None, False
+
+
 def _index_status_impl() -> dict[str, Any]:
     mirror = db.get_conn()
     row = mirror.execute(f"""
@@ -1874,6 +1895,11 @@ def _index_status_impl() -> dict[str, Any]:
             )
         )
     )
+    backlog, scanner_state_readable = _action_scan_backlog(mirror)
+    action_scan_lag = None
+    if backlog is not None:
+        oldest_waiting = now if backlog.oldest_unix is None else backlog.oldest_unix
+        action_scan_lag = max(0.0, now - oldest_waiting)
     source_newest = (
         _finite_number(last_sync["value"].get("source_newest_unix")) if last_sync else None
     )
@@ -1896,6 +1922,8 @@ def _index_status_impl() -> dict[str, Any]:
             and semantic_healthy
             and (not config.ENABLE_SEMANTIC_INDEX or semantic_index_fully_indexed)
             and row["action_writes_needing_review"] == 0
+            and scanner_state_readable
+            and (action_scan_lag or 0) <= _ACTION_SCAN_MAX_LAG_SECONDS
         ),
         "messages": row["messages"],
         "chunks": row["chunks"],
@@ -1913,6 +1941,11 @@ def _index_status_impl() -> dict[str, Any]:
         "resolved_contacts": row["resolved_contacts"],
         "current_aliases": row["current_aliases"],
         "action_writes_needing_review": row["action_writes_needing_review"],
+        # Null while actions are off, and before the first live scan.
+        "action_scan_pending_messages": backlog.pending_messages if backlog else None,
+        "action_scan_lag_seconds": (
+            round(action_scan_lag, 1) if action_scan_lag is not None else None
+        ),
         "contacts_last_refreshed_unix": contact_state["updated_unix"] if contact_state else None,
         "contacts_refresh": contact_state["value"] if contact_state else None,
         # Why the latest attempt changed nothing, such as ``mass_clear_blocked``.
@@ -2086,7 +2119,9 @@ Key fields: healthy (true when every check passes), oldest_message and \
 newest_message (the archive covers only this range, local time; say so when \
 asked about earlier texts), sync_age_seconds (seconds since the \
 last sync), messages and contacts (counts), local_search_available, \
-semantic_search_available. Other fields are detailed diagnostics; \
+semantic_search_available, action_scan_lag_seconds (age of the oldest \
+message the action scanner has not read; null when off). Other fields are \
+detailed diagnostics; \
 scheduler_installed only means the background sync is installed, not that it \
 last succeeded.
 

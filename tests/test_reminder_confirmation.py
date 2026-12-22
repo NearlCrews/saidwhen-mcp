@@ -23,6 +23,8 @@ from tests._helpers import (
     reminder_script_fields,
 )
 
+pytestmark = pytest.mark.usefixtures("no_date_has_passed")
+
 _REMINDER_ID = "x-apple-reminder://0A1B2C3D-4E5F-4A6B-8C7D-9E0F1A2B3C4D"
 
 

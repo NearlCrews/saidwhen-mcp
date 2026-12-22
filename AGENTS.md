@@ -83,6 +83,8 @@ root.
   the archive, which tool fits which question). Update it with any tool,
   parameter, or result-field change; `tests/test_agent_skill.py` checks
   that it names every registered tool.
+- `actions/backlog.py` counts the messages the scanner has yet to read; only
+  `index_status` uses it, and it writes nothing.
 - `actions/scanner.py` (the `saidwhen-actions` command: CLI, state,
   delivery loop) with `actions/extraction.py`, `actions/ledger.py`,
   `actions/delivery.py`, `actions/duplicates.py`, `actions/plan_changes.py`,

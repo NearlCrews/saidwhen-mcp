@@ -256,6 +256,19 @@ first retries items that an earlier one could not write
 .venv/bin/saidwhen-actions --live                   # write to Calendar and Reminders
 ```
 
+**Catch up.** `index_status` reports the scanner's backlog as
+`action_scan_pending_messages` and `action_scan_lag_seconds`. An hourly run
+reads up to `IMSG_ACTION_MAX_COMPLETION_REQUESTS_PER_RUN` messages (default
+20), so a backlog clears by itself. To clear it sooner, start the installed
+job again each time it finishes:
+
+```bash
+launchctl kickstart "gui/$(id -u)/local.saidwhen-actions"
+```
+
+The scanner does not run while nobody is logged in, so log in soon after a
+restart ([details](host-setup.md#5-restarts-filevault-and-automatic-login)).
+
 **Backfill one event description.** A dry run still reads the event and
 calls the model; a live run replaces the whole description
 ([details](actions.md#backfilling-event-descriptions)).

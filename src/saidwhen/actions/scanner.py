@@ -31,6 +31,7 @@ import sys
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import date as date_type
 from datetime import datetime
 from typing import Any, Literal, TextIO
 
@@ -198,7 +199,7 @@ __all__ = [
 ]
 
 
-STATE_FILE = config.DATA_DIR / "scanner_state.json"
+STATE_FILE = config.DATA_DIR / config.SCANNER_STATE_NAME
 
 
 # A trigger whose model answer cannot be used (cut off, refused, or invalid) is
@@ -212,8 +213,8 @@ _MAX_UNUSABLE_COUNT_ENTRIES = 200
 
 
 # An accepted action that could not be written waits in the ledger for a later
-# live run. A write long after the message, or for a day that is over, would
-# surprise the person, so it then goes to review instead.
+# live run. A write long after the message would surprise the person, so it then
+# goes to review instead. So does any action for a day that is over.
 _QUEUE_MAX_AGE_DAYS = 7
 
 
@@ -746,20 +747,39 @@ def _preview_restatement(
     return "skip"
 
 
-def _overdue_reason(action: Action, record: _ActionRecord, queued: _QueuedAction) -> str | None:
-    """Say why a queued action is too old to write unasked, or ``None``."""
-    now = time.time()
-    if queued.queued_unix is None:
+_DATE_PASSED_REASON = "its date had passed before the scan reached it"
+
+
+def _today() -> date_type:
+    """Return the current day in the configured time zone."""
+    return datetime.fromtimestamp(time.time(), config.TZ).date()
+
+
+def _date_has_passed(action: Action) -> bool:
+    """Return whether the action is for a day that is over; today is not."""
+    if not action.date:
+        return False
+    return config.parse_calendar_date(action.date) < _today()
+
+
+def _overdue_reason(
+    action: Action, record: _ActionRecord, queued: _QueuedAction | None
+) -> str | None:
+    """Say why an action comes too late to write unasked, or ``None``.
+
+    ``queued`` is given for an action left from an earlier run. A new one can
+    be late too: a scan that is days behind reads plans that are over.
+    """
+    if queued is None:
+        overdue = _DATE_PASSED_REASON if _date_has_passed(action) else None
+    elif queued.queued_unix is None:
         overdue = "no record of when it was queued"
     # ``abs``: a time far in the future is a wrong clock, not a fresh action.
-    elif abs(now - queued.queued_unix) > _QUEUE_MAX_AGE_DAYS * 86_400:
+    elif abs(time.time() - queued.queued_unix) > _QUEUE_MAX_AGE_DAYS * 86_400:
         overdue = f"queued for more than {_QUEUE_MAX_AGE_DAYS} days"
-    elif (
-        action.date
-        and config.parse_calendar_date(action.date) < datetime.fromtimestamp(now, config.TZ).date()
-    ):
-        overdue = "its date passed while it was queued"
     else:
+        overdue = "its date passed while it was queued" if _date_has_passed(action) else None
+    if overdue is None:
         return None
     if record.status == "reserved":
         return f"{overdue}; it was never written"
@@ -778,7 +798,7 @@ def _gate_persisted_record(
     Records exist only on the live path. Only ``"deliver"`` proceeds;
     ``"skip"`` leaves the record untouched for review or finality, and
     ``"failed"`` marks the run as failed. ``queued`` is given for an action
-    left from an earlier run, which must also not be overdue.
+    left from an earlier run, which must also not have waited too long.
     """
     fingerprint = record.candidate_key
     if record.status in {"created", "dismissed"}:
@@ -816,8 +836,13 @@ def _gate_persisted_record(
             file=sys.stderr,
         )
         return "failed"
-    overdue = _overdue_reason(action, record, queued) if queued is not None else None
+    overdue = _overdue_reason(action, record, queued) if record.status != "needs_review" else None
     if overdue is not None:
+        if record.status == "reserved":
+            # A late repeat of something already written needs no review.
+            restated = _gate_restatement(conn, action, fingerprint)
+            if restated != "deliver":
+                return restated
         print(
             f"  Not writing {_private_log_value(action.title)}: {overdue}. "
             "Run saidwhen-actions --review-actions.",
@@ -1083,6 +1108,12 @@ def _deliver_actions(
         gate = _preview_restatement(action_conn, action, fingerprint, previewed)
         if gate != "deliver":
             action_failed = action_failed or gate == "failed"
+            continue
+        if _date_has_passed(action):
+            print(
+                f"  [DRY RUN] Would park for review {_private_log_value(action.title)}: "
+                f"{_DATE_PASSED_REASON}."
+            )
             continue
         increment, failed = _deliver_one_action(action_conn, action, fingerprint, dry_run=True)
         created += increment

@@ -15,6 +15,8 @@ from saidwhen.actions import scanner as action_scanner
 from saidwhen.store import db
 from tests._helpers import action_status, new_messages, reserve_candidate
 
+pytestmark = pytest.mark.usefixtures("no_date_has_passed")
+
 
 @pytest.fixture
 def mirror(mirror, tmp_path, monkeypatch):

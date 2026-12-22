@@ -7,6 +7,7 @@ specially, but doesn't add them to ``sys.modules`` under their bare name.
 
 import os
 import sys
+from datetime import date
 from pathlib import Path
 
 import pytest
@@ -82,6 +83,18 @@ def _no_real_reminders(monkeypatch):
     monkeypatch.setattr(action_delivery, "_OSASCRIPT", "/dev/null/saidwhen-tests/osascript")
     monkeypatch.setattr(action_delivery, "_remindctl_available", lambda: False)
     monkeypatch.setattr(action_delivery, "_reminders_scriptable", lambda: True)
+
+
+@pytest.fixture
+def no_date_has_passed(monkeypatch):
+    """Scan on a day before every fixed date in the tests, so no action is late.
+
+    The scanner parks an action for a day that is over. Tests about anything
+    else must not start failing once their made-up dates are in the past.
+    """
+    from saidwhen.actions import scanner as action_scanner
+
+    monkeypatch.setattr(action_scanner, "_today", lambda: date(2025, 1, 1))
 
 
 @pytest.fixture(autouse=True)

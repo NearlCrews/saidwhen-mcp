@@ -34,6 +34,7 @@ from dotenv import dotenv_values
 ROOT_DIR = Path(__file__).resolve().parents[2]
 ENV_FILE = ROOT_DIR / ".env"
 MIRROR_DB_NAME = "imessages.db"
+SCANNER_STATE_NAME = "scanner_state.json"
 # The archive lives outside the checkout so deleting or cleaning the
 # repository (``git clean -fdx``) cannot destroy message history.
 DATA_DIR_DEFAULT = Path.home() / "Library" / "Application Support" / "saidwhen"

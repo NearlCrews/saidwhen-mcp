@@ -204,6 +204,21 @@ A waiting item is never written long after the fact. It goes to
 A waiting plan change that would need a model call to pick its event also goes
 to review.
 
+## Late scans
+
+Each run reads a limited number of messages, so after a break (the Mac was
+off, or nobody was logged in) the scanner catches up over several runs. An
+item it finds then may be for a day that is already over. Such an item goes to
+`--review-actions` instead of being written, with the reason `its date had
+passed before the scan reached it`. An item for today is still written, and a
+repeat of something already written is dismissed as usual.
+
+`index_status` shows how far the scanner is behind:
+`action_scan_pending_messages` counts the messages it has yet to read, and
+`action_scan_lag_seconds` is the age of the oldest one. More than a day behind
+makes `healthy` false. See
+[operations](operations.md#action-scanner-operations) for catching up.
+
 ## Repeated messages
 
 A message that restates a plan the scanner already wrote from the same chat
@@ -308,8 +323,9 @@ The scanner stops and waits for you, without retrying, when:
   written (once more, after a reported failure). What reaches you is a
   write that failed twice, one Reminders could not answer about, or one
   that cannot be told from another reminder made from the same message;
-- an item [waited too long](#writes-that-wait), or its date passed first. The
-  reason says whether it was never written or may have been;
+- an item [waited too long](#writes-that-wait), or its date passed before it
+  could be written or [before the scan reached it](#late-scans). The reason
+  says whether it was never written or may have been;
 - a stored item can no longer be read, for example after a limit was lowered;
 - a message was edited after it already produced, or may have produced, an
   external write (a retracted message only invalidates a snapshot that was

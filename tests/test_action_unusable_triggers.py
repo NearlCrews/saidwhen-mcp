@@ -20,6 +20,8 @@ from saidwhen.actions import scanner as action_scanner
 from saidwhen.store import db
 from tests._helpers import action_payload, make_fake_openai
 
+pytestmark = pytest.mark.usefixtures("no_date_has_passed")
+
 _TS = 1_785_800_000.0
 
 
