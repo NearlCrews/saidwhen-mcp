@@ -25,7 +25,7 @@ import sqlite3
 import sys
 from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any, Literal, cast, get_args
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast, get_args
 
 from saidwhen import config
 from saidwhen.integrations import openai_client
@@ -82,15 +82,18 @@ _LANCE_RESULT_COLUMNS = [
 ]
 _MAX_RESULT_PARTICIPANTS_CHARS = 4_096
 _MAX_RESULT_TEXT_CHARS = 16_000
+# The largest chunk any ``IMSG_CHUNK_MAX_CHARS`` allows. Stored chunks keep the
+# size they were built with, so the current setting cannot judge them.
+_MAX_CHUNK_TEXT_CHARS = 1_000_000
 
 
 def _relative_time(unix_ts: float) -> str:
     """Describe a timestamp relative to now, such as ``3h ago`` or ``in 2d``.
 
-    A value no calendar can represent (a missing date, NaN, or an out-of-range
-    year left by an earlier version) returns
-    :data:`config.INVALID_TIMESTAMP_TEXT`, as :func:`config.format_ts` does,
-    so one bad row cannot fail a whole result page.
+    A value no calendar can represent (NaN, or an out-of-range year left by an
+    earlier version) returns :data:`config.INVALID_TIMESTAMP_TEXT`, as
+    :func:`config.format_ts` does, so one bad row cannot fail a whole result
+    page. Unlike ``format_ts``, this also accepts a missing date.
     """
     now = datetime.now(tz=UTC)
     try:
@@ -132,6 +135,19 @@ def _clamped_int(value: object, *, name: str, minimum: int, maximum: int) -> int
     return max(minimum, min(value, maximum))
 
 
+def _is_utf8_text(value: str) -> bool:
+    """Return whether SQLite can bind ``value``.
+
+    A command-line byte that is not valid UTF-8 reaches Python as a lone
+    surrogate, which has no UTF-8 form.
+    """
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def _validate_contact_text(value: object, *, required: bool = True) -> str | None:
     """Validate one bounded identity value before opening private storage."""
     if value is None and not required:
@@ -140,6 +156,8 @@ def _validate_contact_text(value: object, *, required: bool = True) -> str | Non
         raise ValueError("contact must be a non-empty string")
     if "\x00" in value or len(value) > MAX_CONTACT_LEN:
         raise ValueError("contact must be at most 320 characters without NUL bytes")
+    if not _is_utf8_text(value):
+        raise ValueError("contact must be valid UTF-8 text")
     return value
 
 
@@ -679,8 +697,146 @@ _FALLBACK_STOPWORDS = frozenset(
 _FALLBACK_MAX_TERMS = 12
 _FALLBACK_PREFIX_MIN_CHARS = 4
 _FTS_TOKEN_RE = re.compile(r"\w+")
-# One query operand: a quoted phrase or a whitespace-delimited word.
-_FTS_OPERAND_RE = re.compile(r'"[^"]*"|\S+')
+# FTS5 reads these uppercase words as operators wherever they stand alone, so
+# ``dinner*NOT friday`` excludes just as ``dinner NOT friday`` does.
+_FTS_OPERATOR = r"\b(?:AND|OR|NOT)\b"
+_FTS_NEAR_GROUP = r"\bNEAR\s*\("
+_FTS_PHRASE = r'"(?:[^"]|"")*"'
+_FTS_LEXER_RE = re.compile(
+    rf"(?P<phrase>{_FTS_PHRASE}(?:\s*\*)?)"
+    rf"|(?P<open>{_FTS_NEAR_GROUP}|\()"
+    r"|(?P<close>\))"
+    rf"|(?P<operator>{_FTS_OPERATOR})"
+    rf'|(?P<word>(?:(?!{_FTS_OPERATOR}|{_FTS_NEAR_GROUP})[^\s()"])+)'
+)
+# From the first to the last character the tokenizer would index.
+_FTS_SEARCHABLE_RE = re.compile(r"[^\W_](?:.*[^\W_])?", re.DOTALL)
+# Quoting these would exclude less than the caller asked for: a proximity group
+# becomes plain words, and the column of a ``name:word`` filter a word to match.
+_FTS_SPECIAL_SYNTAX_RE = re.compile(rf"{_FTS_NEAR_GROUP}|[^\W\d_]\w*[\s}}]*:")
+# Deeper nesting would overflow the FTS5 parser's own stack.
+_MAX_QUERY_NESTING = 20
+
+
+class _RetryQuery(NamedTuple):
+    """A query read for a retry: what must match, what must not, and its words."""
+
+    required: str | None
+    excluded: list[str]
+    words: list[str]
+
+
+class _OperandGroup:
+    """The operands of one parenthesised group, or of the whole query."""
+
+    def __init__(self, *, excluded: bool) -> None:
+        self.alternatives: list[list[str]] = [[]]
+        self.excluded = excluded
+        self.negate_next = False
+
+    def expression(self) -> str | None:
+        """Render the group with an explicit AND between operands."""
+        alternatives = [operands for operands in self.alternatives if operands]
+        if not alternatives:
+            return None
+        if len(alternatives) == 1 and len(alternatives[0]) == 1:
+            return alternatives[0][0]
+        rendered = [" AND ".join(operands) for operands in alternatives]
+        if len(rendered) > 1:
+            rendered = [
+                f"({text})" if len(operands) > 1 else text
+                for text, operands in zip(rendered, alternatives, strict=True)
+            ]
+        return f"({' OR '.join(rendered)})"
+
+
+def _quoted_operand(kind: str, text: str) -> str | None:
+    """Quote one phrase or word, keeping a trailing ``*``; None if nothing is searchable."""
+    searchable = _FTS_SEARCHABLE_RE.search(text)
+    if searchable is None:
+        return None
+    if kind == "phrase":
+        return text[: text.rindex('"') + 1] + ("*" if text.endswith("*") else "")
+    prefix = "*" if text.startswith("*", searchable.end()) else ""
+    return _fts_phrase(searchable.group()) + prefix
+
+
+def _read_retry_query(query: str) -> _RetryQuery | None:
+    """Read a query leniently: quote every operand, forgive stray punctuation.
+
+    Whatever ``NOT`` excludes is excluded from the whole retry, and is only
+    ever widened: an exclusion inside an excluded group is dropped. Returns
+    None when it is unclear what ``NOT`` covers, because a retry could then
+    return exactly what the caller ruled out.
+    """
+    tokens = [(str(match.lastgroup), match.group()) for match in _FTS_LEXER_RE.finditer(query)]
+    depth = 0
+    balanced = True
+    for kind, _ in tokens:
+        depth += (kind == "open") - (kind == "close")
+        balanced = balanced and 0 <= depth <= _MAX_QUERY_NESTING
+    balanced = balanced and depth == 0
+    if query.count('"') % 2 and re.search(r"\bNOT\b", query):
+        return None
+    if ("operator", "NOT") in tokens and (
+        not balanced or _FTS_SPECIAL_SYNTAX_RE.search(re.sub(_FTS_PHRASE, "phrase", query))
+    ):
+        return None
+    if not balanced:
+        tokens = [token for token in tokens if token[0] not in {"open", "close"}]
+
+    groups = [_OperandGroup(excluded=False)]
+    excluded: list[str] = []
+    words: list[str] = []
+    for kind, text in tokens:
+        group = groups[-1]
+        if kind == "operator":
+            if text == "OR":
+                group.alternatives.append([])
+            elif text == "NOT":
+                group.negate_next = True
+            continue
+        if kind == "open":
+            groups.append(_OperandGroup(excluded=group.excluded or group.negate_next))
+            continue
+        if kind == "close":
+            if group.negate_next:
+                return None
+            operand = groups.pop().expression()
+            group = groups[-1]
+        else:
+            operand = _quoted_operand(kind, text)
+        if group.negate_next:
+            if operand is None:
+                return None
+            group.negate_next = False
+            if not group.excluded:
+                excluded.append(operand)
+        elif operand is not None:
+            group.alternatives[-1].append(operand)
+            if kind != "close" and not group.excluded:
+                words.extend(_FTS_TOKEN_RE.findall(text))
+    return _RetryQuery(groups[0].expression(), excluded, words)
+
+
+def _excluding(expression: str, excluded: list[str]) -> str:
+    return expression + "".join(f" NOT {operand}" for operand in excluded)
+
+
+def _all_terms_expression(query: str) -> str | None:
+    """Rewrite a query FTS5 refused so that every operand is still required.
+
+    Quoted phrases, operators, parentheses, and a trailing ``*`` keep their
+    meaning. Returns None when nothing may be searched for.
+    """
+    parts = _read_retry_query(query)
+    if parts is None:
+        return None
+    if parts.required is not None:
+        return _excluding(parts.required, parts.excluded)
+    # Searching for the whole phrase only helps when no operand was left: any
+    # text that holds the phrase also holds every operand.
+    return None if parts.excluded else _fts_phrase(query)
 
 
 def _any_terms_expression(query: str) -> str | None:
@@ -691,36 +847,25 @@ def _any_terms_expression(query: str) -> str | None:
     still find "restaurants"). Whatever the query excluded with ``NOT`` stays
     excluded, so the fallback never returns exactly what the caller ruled out.
     """
-    terms: list[str] = []
-    excluded: list[str] = []
-    positive: list[str] = []
-    negated = False
-    for operand in _FTS_OPERAND_RE.findall(query):
-        if operand == "NOT":  # the FTS5 operator is uppercase only
-            negated = True
-            continue
-        if negated:
-            tokens = _FTS_TOKEN_RE.findall(operand.casefold())
-            if tokens and len(excluded) < _FALLBACK_MAX_TERMS:
-                excluded.append(_fts_phrase(" ".join(tokens)))
-        else:
-            positive.append(operand)
-        negated = False
-    for token in _FTS_TOKEN_RE.findall(" ".join(positive).casefold()):
-        if token in _FALLBACK_STOPWORDS or token in terms:
-            continue
-        terms.append(token)
+    parts = _read_retry_query(query)
+    if parts is None:
+        return None
+    # Folded only to compare: the index folds case its own way, and the
+    # casefold of "Straße" or "İstanbul" is a different word to it.
+    terms: dict[str, str] = {}
+    for word in parts.words:
+        folded = word.casefold()
+        if folded not in _FALLBACK_STOPWORDS:
+            terms.setdefault(folded, word)
         if len(terms) == _FALLBACK_MAX_TERMS:
             break
     if not terms:
         return None
     expression = " OR ".join(
         _fts_phrase(term) + ("*" if len(term) >= _FALLBACK_PREFIX_MIN_CHARS else "")
-        for term in terms
+        for term in terms.values()
     )
-    if excluded:
-        expression = f"({expression})" + "".join(f" NOT {phrase}" for phrase in excluded)
-    return expression
+    return _excluding(f"({expression})", parts.excluded) if parts.excluded else expression
 
 
 def _search_sqlite_fts(
@@ -734,11 +879,17 @@ def _search_sqlite_fts(
 ) -> list[dict[str, Any]]:
     """Search the authoritative SQLite mirror without network/API access.
 
-    The query first runs as written (implicit AND, FTS5 syntax allowed). When
-    that expression matches nothing at all, it is retried as an OR of its
-    non-filler keywords. The choice depends only on whether the exact
-    expression has any match, never on ``offset``, so every page of one query
-    uses the same strategy and result ordering.
+    The query first runs as written (implicit AND, FTS5 syntax allowed). If
+    FTS5 refuses its syntax, a rewritten form that still requires every
+    operand runs instead. When that expression matches nothing at all, the
+    query is retried as an OR of its non-filler keywords. The choice depends
+    only on the query and on whether an expression has any match, never on
+    ``offset``, so every page of one query uses the same strategy and result
+    ordering.
+
+    A reaction quotes the message it answers, so it is listed after every real
+    message rather than dropped: it can be the only copy of a message that is
+    no longer archived.
     """
     window_clauses, window_params = _date_window("m.date_unix", after_ts, before_ts)
     where = ["m.text IS NOT NULL", "m.text != ''", *window_clauses]
@@ -758,12 +909,13 @@ def _search_sqlite_fts(
                substr(COALESCE(c.participants, ''),1,{_MAX_RESULT_PARTICIPANTS_CHARS})
                    AS participants,
                substr(COALESCE(c.display_name, ''),1,1024) AS group_name,
+               CASE WHEN {message_types.tapback_sql("m")} THEN 1 ELSE 0 END AS is_reaction,
                bm25(messages_fts) AS rank
         FROM messages_fts
         JOIN messages m ON m.rowid=messages_fts.rowid
         LEFT JOIN chats c ON c.chat_id=m.chat_id
         WHERE {match_where}
-        ORDER BY rank, m.date_unix DESC, m.rowid DESC
+        ORDER BY is_reaction, rank, m.date_unix DESC, m.rowid DESC
         LIMIT ? OFFSET ?
     """
 
@@ -780,18 +932,18 @@ def _search_sqlite_fts(
             is not None
         )
 
-    expression = query
+    expression: str | None = query
+    strategy = "exact"
     try:
-        rows = run(expression)
+        rows = run(query)
     except sqlite3.OperationalError as error:
         if not db.is_fts_query_error(error):
             raise
-        # Natural-language punctuation may not be valid FTS syntax. A quoted
-        # phrase keeps the retry deterministic and local.
-        expression = _fts_phrase(query)
-        rows = run(expression)
-    strategy = "exact"
-    if not rows and (offset == 0 or not has_any_match(expression)):
+        # Natural-language punctuation may not be valid FTS syntax.
+        expression = _all_terms_expression(query)
+        strategy = "all_terms"
+        rows = [] if expression is None else run(expression)
+    if not rows and (offset == 0 or expression is None or not has_any_match(expression)):
         fallback = _any_terms_expression(query)
         if fallback is not None:
             rows = run(fallback)
@@ -811,7 +963,9 @@ def _search_sqlite_fts(
                 "chat_id": row["chat_id"],
                 "participants": group_name
                 or _resolve_participants(row["participants"], name_cache),
+                "group_name": group_name,
                 "sender": _sender_label(row["is_from_me"], row["sender_handle"], name_cache),
+                "is_reaction": bool(row["is_reaction"]),
                 "start_date": timestamp,
                 "end_date": timestamp,
                 "relative_time": _relative_time(row["date_unix"]),
@@ -969,7 +1123,7 @@ def _validate_lance_results(results: object) -> list[dict[str, Any]]:
             or not chat_id_text.isdigit()
             or int(chat_id_text) <= 0
             or not isinstance(text, str)
-            or len(text) > config.CHUNK_MAX_CHARS
+            or len(text) > _MAX_CHUNK_TEXT_CHARS
             or start is None
             or end is None
             or start > end
@@ -996,23 +1150,36 @@ def _retrieve_lance_results(
 ) -> list[dict[str, Any]]:
     """Embed the query remotely, then run the vector or hybrid retrieval path."""
     hybrid = mode == "hybrid"
+    label = "hybrid" if hybrid else "vector"
     # Without a key nothing is sent. With one, even a request that fails has
     # handed the query text to the provider.
     query_sent = openai_client.get_openai_client() is not None
     vector = _get_query_embedding(query)
     if vector is None:
+        cause = (
+            "failed because the embedding request failed; retry or use mode='local'."
+            if query_sent
+            else "requires OPENAI_API_KEY; use mode='local'."
+        )
         raise _SearchBackendError(
-            "Hybrid search requires a successful query embedding; retry or use mode='local'."
-            if hybrid
-            else "Vector search requires OPENAI_API_KEY",
+            f"{label.capitalize()} search {cause}",
             query_sent=query_sent,
         )
     try:
         if hybrid:
             return _search_hybrid(table, query, vector, lance_filter, fetch_limit)
         return _search_vector(table, vector, lance_filter, fetch_limit)
-    except (ValueError, RuntimeError, OSError) as e:
-        label = "hybrid" if hybrid else "vector"
+    except (
+        ArithmeticError,
+        ImportError,
+        LookupError,
+        OSError,
+        RuntimeError,
+        TypeError,
+        ValueError,
+    ) as e:
+        # Wide, because LanceDB passes on Arrow errors of all these kinds and
+        # any that escaped would hide that the query was already sent.
         print(f"Warning: {label} search failed ({type(e).__name__})", file=sys.stderr)
         raise _SearchBackendError(
             f"{label.capitalize()} search failed; retry with mode='local'.",
@@ -1117,6 +1284,7 @@ def _format_lance_results(
                 "chunk_id": result.get("chunk_id", ""),
                 "chat_id": _lance_chat_id(display_chat_id),
                 "participants": group_name or _resolve_participants(participants_raw, name_cache),
+                "group_name": group_name,
                 "start_date": config.format_ts(start_date_unix),
                 "end_date": config.format_ts(end_date_unix),
                 "relative_time": _relative_time(start_date_unix),
@@ -1168,18 +1336,21 @@ def search_messages(
 
     Returns:
         A ``SearchResults`` list of result dicts with keys: chunk_id,
-        participants, start_date, end_date, relative_time, score, text,
-        effective_mode, external_api_used, and optional truncation metadata;
-        or one ``{"error": ...}`` row, with a ``code`` when the caller can
-        act on the kind of failure. Its attributes describe the request
-        whatever the list holds: the mode that answered, whether the query
-        text was sent to the embedding provider, and the matched contact.
+        participants, group_name, start_date, end_date, relative_time, score,
+        text, effective_mode, external_api_used, and optional truncation
+        metadata; local hits add message_id, sender, is_reaction, and
+        query_strategy. Or one ``{"error": ...}`` row, with a ``code`` when
+        the caller can act on the kind of failure. Its attributes describe the
+        request whatever the list holds: the mode that answered, whether the
+        query text was sent to the embedding provider, and the matched contact.
 
     """
     if not isinstance(query, str) or not query.strip():
         return _search_error("Search query must be a non-empty string")
     if len(query) > MAX_QUERY_LEN or "\x00" in query:
         return _search_error("Search query must be 1-1000 characters without NUL bytes")
+    if not _is_utf8_text(query):
+        return _search_error("Search query must be valid UTF-8 text")
     if not isinstance(mode, str) or mode not in _SEARCH_MODES:
         return _search_error("Unsupported search mode")
     try:
@@ -1220,7 +1391,7 @@ def search_messages(
         hits = _search_sqlite_fts(
             mirror, query, contact_handles, after_ts, before_ts, limit, offset
         )
-    except sqlite3.OperationalError as e:
+    except sqlite3.Error as e:
         print(
             f"Warning: local FTS search failed ({type(e).__name__})",
             file=sys.stderr,
@@ -1378,21 +1549,29 @@ def _search_semantic_locked(
                 "Semantic index changed during search; no potentially "
                 "stale results were returned. Retry or use mode='local'."
             )
-        results = _dedupe_results(_validate_lance_results(results))
+        return _format_lance_results(
+            mirror,
+            _dedupe_results(_validate_lance_results(results)),
+            offset=offset,
+            limit=limit,
+            effective_mode=mode,
+            external_api_used=True,
+            after_ts=after_ts,
+            before_ts=before_ts,
+        )
     except _SearchBackendError as error:
         # Retrieval succeeded, so the query text was sent before this failure.
         error.query_sent = True
         raise
-    return _format_lance_results(
-        mirror,
-        results,
-        offset=offset,
-        limit=limit,
-        effective_mode=mode,
-        external_api_used=True,
-        after_ts=after_ts,
-        before_ts=before_ts,
-    )
+    except sqlite3.Error as error:
+        print(
+            f"Warning: semantic results could not be read ({type(error).__name__})",
+            file=sys.stderr,
+        )
+        raise _SearchBackendError(
+            "Semantic results could not be read from the local archive; retry or use mode='local'.",
+            query_sent=True,
+        ) from error
 
 
 def _encode_cursor(date_unix: float, rowid: int) -> str:
@@ -1778,6 +1957,7 @@ def list_conversations(
                 "chat_id": r["chat_id"],
                 "conversation": r["display_name"]
                 or _resolve_participants(r["participants"], name_cache),
+                "group_name": r["display_name"] or "",
                 "participants_raw": r["participants"],
                 "last_message_at": config.format_ts(r["date_unix"]),
                 "last_message_from_me": bool(r["is_from_me"]),
@@ -2150,7 +2330,8 @@ def _print_conversation(results: list[dict[str, Any]]) -> None:
             r.get("relative_time", ""),
             max_chars=128,
         )
-        print(f"--- {start} -> {end} ({relative}) ---")
+        sender = config.sanitize_untrusted_display(r.get("participants", ""), max_chars=512)
+        print(f"--- {start} -> {end} ({relative}) {sender} ---")
         print(_body(r.get("text", "")))
         print()
 
@@ -2327,6 +2508,8 @@ def main() -> int:
         after=args.after,
         before=args.before,
     )
+    if results.fell_back:
+        print("Note: semantic search is unavailable; showing local results.", file=sys.stderr)
     _print_results(results, verbose=args.verbose)
     return int(bool(results and "error" in results[0]))
 

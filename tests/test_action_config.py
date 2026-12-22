@@ -148,6 +148,14 @@ def test_tz_file_path_resolves_through_zoneinfo_tree(tmp_path):
     assert timezone.key == "America/Chicago"
 
 
+def test_relative_message_source_is_resolved_from_the_checkout(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+
+    relative = _reload_config(monkeypatch, IMSG_CHAT_DB="copies/chat.db")
+
+    assert relative.CHAT_DB == relative.ROOT_DIR / "copies" / "chat.db"
+
+
 def test_log_directory_defaults_to_the_user_library_and_is_configurable(monkeypatch, tmp_path):
     default = _reload_config(monkeypatch, IMSG_LOG_DIR="")
     assert Path.home() / "Library" / "Logs" / "saidwhen" == default.LOG_DIR

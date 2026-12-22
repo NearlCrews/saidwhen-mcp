@@ -14,7 +14,13 @@ import sqlite3
 import pytest
 
 from saidwhen import config, sync
-from tests._chat_db_harness import BASE_APPLE_NS, DAY_NS, add_messages
+from tests._chat_db_harness import (
+    BASE_APPLE_NS,
+    DAY_NS,
+    add_messages,
+    make_revision_sweep_due,
+    open_chat_db,
+)
 
 
 def _add_source_row(path, rowid: int, **columns) -> None:
@@ -167,3 +173,66 @@ def test_builder_tolerates_an_archived_row_with_an_unrepresentable_date(mirror):
     (document,) = [row[0] for row in mirror.execute("SELECT document FROM chunks")]
     assert "fine" in document
     assert "undatable" not in document
+
+
+def test_sweep_finds_a_row_completed_after_the_watermark_passed_it(mirror, chat_db):
+    add_messages(chat_db, [1, 2, 3, 4])
+    with sqlite3.connect(chat_db) as source:
+        source.execute("UPDATE message SET text=NULL WHERE ROWID=2")
+        source.execute("DELETE FROM chat_message_join WHERE message_id=3")
+    sync.sync()
+    # Messages fills both in without an edit stamp.
+    with sqlite3.connect(chat_db) as source:
+        source.execute("UPDATE message SET text='late body' WHERE ROWID=2")
+        source.execute("INSERT INTO chat_message_join(chat_id,message_id) VALUES(1,3)")
+    make_revision_sweep_due()
+
+    sync.sync()
+
+    rows = mirror.execute("SELECT rowid,text,chat_id FROM messages ORDER BY rowid").fetchall()
+    assert [tuple(row) for row in rows] == [
+        (1, "message 1", 1),
+        (2, "late body", 1),
+        (3, "message 3", 1),
+        (4, "message 4", 1),
+    ]
+    documents = [
+        row[0] for row in mirror.execute("SELECT document FROM chunks ORDER BY chunk_index")
+    ]
+    assert [document.rsplit(": ", 1)[-1] for document in documents] == [row[1] for row in rows]
+    assert sync.load_state()["last_rowid"] == 4
+
+
+def test_sweep_recheck_skips_settled_and_purged_rows(mirror, chat_db, capsys):
+    add_messages(chat_db, [1, 2, 5])
+    _add_source_row(chat_db, 4, text="   ")
+    sync.sync()
+    cutoff = config.apple_to_unix(BASE_APPLE_NS + 3 * DAY_NS)
+    sync.purge_before(cutoff)
+    with open_chat_db(chat_db) as source:
+        unsettled = sync._iter_unsettled_rowids(
+            source, mirror, from_rowid=1, through_rowid=5, purge_cutoff=cutoff
+        )
+        assert list(unsettled) == [[4]]
+    make_revision_sweep_due()
+    capsys.readouterr()
+
+    sync.sync()
+
+    assert [row[0] for row in mirror.execute("SELECT rowid FROM messages")] == [5]
+    assert "No new messages" in capsys.readouterr().out
+
+
+def test_sweep_does_not_reimport_old_rows_into_kept_history(mirror, chat_db):
+    """Old rows the mirror lacks may cover only part of a history chunk."""
+    add_messages(chat_db, [1, 20])
+    sync.sync()
+    mirror.execute("DELETE FROM messages WHERE rowid=1")
+    mirror.commit()
+    chunks = _chunk_rows(mirror)
+    make_revision_sweep_due()
+
+    sync.sync()
+
+    assert [row[0] for row in mirror.execute("SELECT rowid FROM messages")] == [20]
+    assert _chunk_rows(mirror) == chunks

@@ -17,6 +17,33 @@ All notable changes are documented here. The project follows
   mirror holds a message whose source date is absent; that message is
   reported at the Unix epoch, as it already was in `resolve_contact` and in
   each result row.
+- **Action context.** Each extraction request now also includes up to five
+  messages after the new one, your own replies included, so a reply that
+  declines or moves a plan is seen.
+- **Writes that wait.** An item that could not be written waits in the local
+  ledger, and later live runs retry it without sending the message to the
+  model again. After 7 days, or once its date has passed, it goes to
+  `--review-actions` instead of being written.
+- **Plan changes.** A new day alone keeps the event's current time and
+  length. A change that names a different plan than the one on record goes to
+  review.
+- **`--backfill`.** It uses the exact message an event was made from, group
+  chats included, and refuses an event that was deleted in Calendar.
+- **`--review-actions`.** It also lists Calendar writes that are not
+  confirmed yet.
+- **Unsent messages.** An edit that leaves a message with neither body nor
+  attachment is how Messages can record an unsend. The archive now shows
+  `[unsent]` for it, as it does for other unsent messages, and a reaction no
+  longer quotes a message that was unsent or purged.
+- **Replaced Messages database.** Every sync first compares the GUIDs of a
+  sample of messages it already holds and stops with
+  `source_identity_conflict` before it writes anything if they differ. A
+  replacement database with fewer messages went unnoticed before.
+- **Unknown tool arguments.** An MCP tool refuses an argument it does not
+  declare with `invalid_argument` and names the valid ones, instead of
+  ignoring it and answering a wider question.
+- **Reactions in search.** Local search lists tapback reactions after every
+  message and marks them `is_reaction`.
 
 ### Fixed
 
@@ -69,6 +96,79 @@ All notable changes are documented here. The project follows
 - **Interrupted writes.** The action-ledger and contact-refresh transactions
   roll back on every exit, including an interrupt, not only on a database
   error.
+- **Archived history.** Deleting, moving, or redating one old message could
+  drop later chunks of the same chat that nothing can regenerate. Only the
+  chunks that hold the message are now removed, in the same transaction. A
+  partial rebuild can no longer drop older messages when the chunks of a chat
+  are not numbered in time order.
+- **Interrupted sync.** An error during a sync phase no longer commits half of
+  that phase together with the recorded error.
+- **Purge.** Rerunning a purge that failed part way now finishes it, including
+  the vectors of purged text and the block on semantic search.
+- **Late messages.** A recent message whose text or chat Messages fills in
+  after sync has read past it is now picked up by the periodic sweep.
+- **Clock set wrong.** A time recorded in the future no longer holds back
+  edits, the periodic sweep, or contact refreshes until that time has passed.
+- **Message text.** A body that mentions a class name such as
+  `NSMutableString` is decoded in full, attachment placeholder characters no
+  longer appear in message text, and one body with invalid UTF-8 no longer
+  stops every sync.
+- **Reaction names.** Your own reactions in a direct chat name you instead of
+  the other person. Migration v24 repairs the ones already stored and removes
+  their quotes of unsent messages. After the first sync with this version,
+  restart any running MCP host: older code cannot open the migrated archive.
+- **Renamed contacts.** A new name also reaches the chats of a group that the
+  person has left.
+- **Contact refresh.** A cut-off or garbled Google reply no longer stops a
+  sync before it builds search chunks; Google contacts are skipped for that
+  run.
+- **One bad message in the action scanner.** A message the model cannot answer
+  (cut off, refused, empty, or malformed), or an item that cannot be written
+  or read, no longer blocks the ones after it.
+- **Similar actions.** Different items with similar titles ("Call Al", "Call
+  Bo") are no longer dropped as repeats, and two reminders from one message
+  are no longer mistaken for each other after a failed write.
+- **Action times.** Reminder due times are right when `IMSG_TIMEZONE` differs
+  from the Mac's timezone, relative dates count from the day the message was
+  sent, and an end time next to a coarse time such as "evening" no longer
+  invalidates the answer.
+- **Action commands.** An empty `--backfill` or `--resolve-action` value is an
+  error and no longer starts a scan, and a plan change that is replayed on a
+  later day no longer adds a second note.
+- **Cut-off provider replies.** A cut-off or non-JSON reply from OpenAI or
+  Google Calendar no longer ends a scan or a backfill with a crash.
+- **Search fallback.** With `semantic` or `hybrid` as the default mode, a
+  malformed API key or an unreadable certificate file falls back to local
+  search instead of returning `search_failed`.
+- **Scheduler reinstall.** Installing over a running job waits for it to stop
+  and retries, instead of leaving the job unloaded.
+- **Helper processes.** A timeout or output limit stops every process a helper
+  started, not only the helper.
+- **`saidwhen-google`.** An unusable auth directory gives a short error instead
+  of a traceback with a local path.
+- **Configuration.** A relative `IMSG_CHAT_DB` is resolved from the project
+  directory. An unknown `~user` path stops with a one-line error, and an
+  invalid name in `.env` is skipped with a warning.
+- **Shell scripts.** Setup and the scheduler scripts work when `CDPATH` is
+  exported.
+- **Documentation.** The host guide says that an unsafe `.env` is ignored with
+  a warning, and `.env.example` marks the values that are examples.
+- **Punctuation in a local search.** A query such as `Luigi's dinner` still
+  requires every word before it widens to any of them, and no retry returns
+  what `NOT` excluded. `query_strategy` has the new value `all_terms`.
+- **Semantic search after a smaller chunk size.** Lowering
+  `IMSG_CHUNK_MAX_CHARS` no longer makes stored chunks invalid.
+- **Paging.** A page with one shortened result no longer promises a next page
+  that does not exist, and no tool offers an offset it would refuse.
+- **Disclosure after a failure.** A search that fails after the query text was
+  sent for embedding says so with `external_api_used: true`.
+- **Server older than the archive.** The tools return `mirror_schema_too_new`
+  and ask for a restart of the MCP host, instead of a generic failure.
+- **Untrusted labels.** Group names and attachment types can no longer imitate
+  the `<MESSAGE>` fence, and the tool descriptions say that names are
+  untrusted and that text arrives escaped.
+- **`saidwhen-search` output.** `--conversation` names who sent each message,
+  and a note says when local results replace the configured mode.
 
 ## [0.1.0] - 2026-12-06
 

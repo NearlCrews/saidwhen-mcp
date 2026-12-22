@@ -626,3 +626,19 @@ def test_refresh_trigger_record_is_not_exposed_by_index_status(
     assert sync._CONTACT_REFRESH_TRIGGER_KEY not in mcp_server._INDEX_STATE_FIELDS
     assert sync._CONTACT_REFRESH_TRIGGER_KEY not in status
     assert record["addressbook"] not in status
+
+
+def test_refresh_stamped_in_the_future_does_not_postpone_the_next_one(
+    mirror, chat_db, addressbook, provider_calls
+):
+    """The clock was ahead during the last refresh and has been corrected since."""
+    _first_sync(chat_db, provider_calls)
+    _age_last_attempt(mirror, -90 * 86_400)
+
+    assert _refresh_reason(mirror, {HANDLE: "Alice Example"}) == "timer"
+
+    # The attempt recorded now counts, even while the old stamp stays ahead.
+    db.put_integration_state(mirror, db.CONTACT_REFRESH_ATTEMPT_KEY, {"status": "ok"})
+    mirror.commit()
+
+    assert _refresh_reason(mirror, {HANDLE: "Alice Example"}) is None

@@ -76,6 +76,29 @@ def test_calendar_events_do_not_ask_reminders(mirror, reminder, writes, monkeypa
     assert writes == [event.title]
 
 
+@pytest.mark.parametrize("change", ["reschedule", "cancel"])
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_a_change_to_a_reminder_is_parked_without_reminders(
+    mirror, reminder, writes, monkeypatch, change, interrupted
+):
+    """It is never written, so waiting for permission would queue it for nothing."""
+
+    def _never(*_args):
+        raise AssertionError("a parked change must not ask Reminders")
+
+    monkeypatch.setattr(action_delivery, "_reminders_scriptable", _never)
+    monkeypatch.setattr(action_scanner, "find_reminder", _never)
+    reminder.change_type = change
+    if interrupted:
+        action_scanner._reserve_action_batches(mirror, [reminder], [1])
+        action_scanner._mark_action_attempting(mirror, action_scanner._action_fingerprint(reminder))
+
+    assert action_scanner._deliver_actions([reminder], dry_run=False) is False
+
+    assert writes == []
+    assert _status(mirror, reminder) == "needs_review"
+
+
 def test_geofenced_reminder_for_remindctl_does_not_ask_applescript(monkeypatch):
     monkeypatch.setattr(action_delivery, "_remindctl_available", lambda: True)
     monkeypatch.setattr(action_delivery, "_reminders_scriptable", lambda: False)

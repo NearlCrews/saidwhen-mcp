@@ -202,13 +202,18 @@ create permanent per-row tombstones.
 The cutoff is the earliest real local instant on that date. A date skipped
 entirely by a timezone transition is rejected. Purge:
 
-- removes older mirror messages/chunks and scrubs private action payload text;
+- removes older mirror messages/chunks, the quotes of those messages in later
+  reactions, and private action payload text;
 - compacts SQLite and LanceDB as available;
 - records a forward-only cutoff that survives `--full`;
 - retains hashes, extraction snapshots, statuses, and external IDs required
   for idempotency/review;
 - converts unresolved affected external outcomes into manual-review state;
 - never changes the Messages source.
+
+If a purge fails after its deletions are committed, semantic search stays
+blocked. Rerun the same command: it deletes the remaining vectors and compacts
+both stores.
 
 This is application retention, not forensic secure erasure. Backups, APFS
 snapshots, synced Calendar/Reminders content, and device remnants are outside
@@ -241,8 +246,10 @@ Keep that setting in `.env`: it is meant as a standing decision, and `--live`
 is the per-run switch.
 
 **Scan.** A first scan considers the last 24 hours. Dry runs and `--lookback`
-scans do not advance watermarks, so repeating them resends the same context
-and may cost money.
+scans do not advance watermarks. Repeating a dry run resends every message
+that no live run has stored an answer for, and may cost money. Each live run
+first retries items that an earlier one could not write
+([details](actions.md#writes-that-wait)).
 
 ```bash
 .venv/bin/saidwhen-actions --lookback 2 --dry-run   # preview the last 2 hours
@@ -259,9 +266,10 @@ calls the model; a live run replaces the whole description
 ```
 
 **Review.** Lists what the scanner would not decide by itself: uncertain
-Reminder outcomes, edited source messages, parked plan changes, possible
-duplicates, and messages whose answer failed validation
-([details](actions.md#reviewing-uncertain-items)). Each row shows its stored
+Reminder outcomes, writes that waited too long or are not confirmed yet,
+edited source messages, parked plan changes, possible duplicates, and messages
+the model gave no usable answer for
+([details](actions.md#reviewing-uncertain-items)). Each row shows its
 reason, for example "plan changes disabled", "ambiguous cancellation",
 "target event was edited by the user", or "possible duplicate of KEY: …",
 where KEY starts the candidate key of the earlier action it resembles.
@@ -282,6 +290,9 @@ and cannot authorize a resolution.
   does not), or `dismissed` if no item should be kept. A reminder listed
   with the reason `the write failed and Reminders has no such reminder` was
   checked and is not there.
+- **Waited too long, or its date passed.** The reason ends with `it was never
+  written` or `an earlier attempt may have written it`. Add the item by hand
+  if it still matters, then resolve it.
 - **Possible duplicate.** It was not written. If it is the same plan as the
   earlier action, resolve it `dismissed`. If it is a separate item, add it to
   Calendar or Reminders yourself, then resolve it `created`. Clear
@@ -329,9 +340,10 @@ and cannot authorize a resolution.
 : An external write may have happened or an already-delivered trigger changed.
   Verify Calendar/Reminders, then use the
   [review commands](#action-scanner-operations). A row with action type
-  `unextracted` is different: the model's answer for that message failed
-  local validation on three consecutive live runs without `--lookback`,
-  nothing was written, and the scanner moved on.
+  `unextracted` is different: the model gave no usable answer for that
+  message three times in a row on live runs without `--lookback`, nothing was
+  written, and the scanner moved on. A reason that ends with `it was never
+  written` is also certain: no write was attempted.
 
 See [verification.md](verification.md) for non-mutating diagnostics and
 explicitly authorized reversible integration checks.

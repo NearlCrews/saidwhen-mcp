@@ -15,6 +15,13 @@ def _fresh_sync_state(mirror) -> None:
     db.put_integration_state(mirror, "last_sync", {"status": "ok", "source_newest_unix": None})
 
 
+def _refuse_objects(value, max_bytes: int) -> str:
+    """Stand in for the text bound, failing on a value no renderer expects."""
+    if type(value) is object:
+        raise TypeError("private detail")
+    return search.config.truncate_utf8(value, max_bytes, marker="…")
+
+
 def _fake_search_results(n: int, **facts) -> search.SearchResults:
     return search.SearchResults(
         (
@@ -159,6 +166,45 @@ def test_search_failed_error_passthrough(monkeypatch):
     out = mcp_server.tool_search_messages(query="hi")
     assert "error" in out
     assert out["error"]["code"] == "search_failed"
+
+
+@pytest.mark.parametrize("sent", [True, False])
+@pytest.mark.parametrize(
+    "rows",
+    [
+        [{"error": "Vector search failed", "code": "semantic_unavailable"}],
+        [{"error": "Local FTS search failed"}],
+        # Neither a row nor a page the envelope can carry.
+        ["not a row"],
+        [{"text": "hit", "relative_time": object()}],
+    ],
+)
+def test_search_error_discloses_a_query_already_sent(monkeypatch, rows, sent):
+    monkeypatch.setattr(mcp_server, "_truncate_utf8", _refuse_objects)
+    monkeypatch.setattr(
+        mcp_server,
+        "search_messages",
+        lambda **_kwargs: search.SearchResults(rows, external_api_used=sent),
+    )
+
+    out = mcp_server.tool_search_messages("q")
+
+    assert set(out) == ({"error", "external_api_used"} if sent else {"error"})
+    assert out.get("external_api_used", sent) is sent
+
+
+def test_oversized_envelope_discloses_a_query_already_sent(monkeypatch):
+    monkeypatch.setattr(mcp_server, "MAX_RESPONSE_CHARS", 200)
+    monkeypatch.setattr(
+        mcp_server,
+        "search_messages",
+        lambda **_kwargs: search.SearchResults(effective_mode="semantic", external_api_used=True),
+    )
+
+    out = mcp_server.tool_search_messages("q", mode="semantic")
+
+    assert out["error"]["code"] == "response_too_large"
+    assert out["external_api_used"] is True
 
 
 def test_empty_semantic_search_discloses_external_attempt(monkeypatch):

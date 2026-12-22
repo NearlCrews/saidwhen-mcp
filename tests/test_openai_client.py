@@ -10,6 +10,9 @@ from saidwhen import config
 from saidwhen.integrations import openai_client
 
 SENTINEL = object()
+# conftest replaces ``openai.OpenAI`` for each test; keep the class itself for
+# tests that run the SDK over an in-process transport.
+_REAL_OPENAI = openai.OpenAI
 
 
 @pytest.fixture(autouse=True)
@@ -145,3 +148,59 @@ def test_client_cleanup_failure_is_sanitized_and_does_not_escape(capsys):
     assert "RuntimeError" in stderr
     assert "private transport detail" not in stderr
     assert openai_client._embed_client is None
+
+
+def _mock_transport(monkeypatch, handler) -> None:
+    """Run the real SDK client over an in-process transport."""
+    monkeypatch.setattr(openai, "OpenAI", _REAL_OPENAI)
+    monkeypatch.setattr(
+        openai_client,
+        "_bounded_http_client",
+        lambda: httpx2.Client(transport=httpx2.MockTransport(handler)),
+    )
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        {"text": "<html>private page</html>"},
+        {"content": b'{"data": [', "headers": {"content-type": "application/json"}},
+        {"json": [1]},
+        {"json": {"data": 5}},
+        {"status_code": 500, "json": {"error": {"message": "private detail"}}},
+    ],
+    ids=["html", "cut-json", "array", "scalar-data", "server-error"],
+)
+def test_every_unusable_embedding_answer_is_a_sanitized_runtime_error(monkeypatch, response):
+    monkeypatch.setattr(config, "OPENAI_API_KEY", "synthetic")
+    fields = {"status_code": 200, **response}
+    _mock_transport(monkeypatch, lambda _request: httpx2.Response(**fields))
+
+    with pytest.raises(RuntimeError, match="embedding batch") as caught:
+        openai_client.embed_texts(["hello"])
+
+    assert "private" not in str(caught.value)
+
+
+def test_request_that_cannot_be_encoded_is_a_sanitized_runtime_error(monkeypatch):
+    # The configuration refuses such a key; the client must not depend on it.
+    monkeypatch.setattr(config, "OPENAI_API_KEY", "\u201csynthetic\u201d")
+    _mock_transport(monkeypatch, lambda _request: pytest.fail("nothing may be sent"))
+
+    with pytest.raises(RuntimeError, match=r"embedding batch failed \(UnicodeEncodeError\)"):
+        openai_client.embed_texts(["hello"])
+
+
+def test_unreadable_ca_bundle_leaves_no_client(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(config, "OPENAI_API_KEY", "synthetic")
+    monkeypatch.setattr(openai, "OpenAI", _REAL_OPENAI)
+    monkeypatch.setenv("SSL_CERT_FILE", str(tmp_path / "local-account-name.pem"))
+
+    assert openai_client.get_openai_client() is None
+    assert openai_client.get_completion_backend() is None
+    with pytest.raises(RuntimeError, match="client is unavailable"):
+        openai_client.embed_texts(["hello"])
+
+    stderr = capsys.readouterr().err
+    assert "configuration error" in stderr
+    assert "local-account-name" not in stderr

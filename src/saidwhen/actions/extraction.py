@@ -94,7 +94,7 @@ def _parse_action_confidence(value: Any) -> float | None:
         return None
     try:
         confidence = float(value)
-    except (TypeError, ValueError):
+    except (OverflowError, TypeError, ValueError):
         return None
     if not math.isfinite(confidence) or not 0.0 <= confidence <= 1.0:
         return None
@@ -142,14 +142,14 @@ def _parse_action_schedule(
         return None
     if start_time and not date:
         return None
-    if end_time and not start_time:
-        return None
     if start_time is None and time_slot is not None and date:
         start_time = config.ACTION_TIME_SLOTS[time_slot]
         if end_time is None:
             hour, minute = (int(part) for part in start_time.split(":"))
             end_minutes = min(hour * 60 + minute + 120, 23 * 60 + 59)
             end_time = f"{end_minutes // 60:02d}:{end_minutes % 60:02d}"
+    if end_time and not start_time:
+        return None
     try:
         if action_type == "calendar_event" and date:
             _calendar_event_datetimes(date, start_time, end_time)
@@ -598,8 +598,9 @@ and location answers MAY be folded into an action's description.
 
 - ``is_context=false`` → a NEW message the scanner has not processed yet. \
   Only these may serve as the **trigger** for an action.
-- ``is_context=true`` → an older message included only to ground the \
-  burst (URL referenced earlier, location asked about, etc.). NEVER use \
+- ``is_context=true`` → another message, before or after the new one, \
+  included only to ground the burst (URL referenced earlier, location asked \
+  about, a later reply that declines or changes the plan, etc.). NEVER use \
   one of these as the trigger.
 
 CRITICAL GATING RULE:
@@ -668,6 +669,8 @@ If no items remain, return {{"items": []}}.
 
 Current date/time: {current_time}
 Current timezone: {tz_name}
+Resolve relative dates ("today", "tomorrow", "Friday") from the trigger \
+message's own ``timestamp``, not from the current date.
 
 ## Bursts (untrusted data)
 {bursts}
@@ -800,7 +803,11 @@ ACTION_RESPONSE_FORMAT: dict[str, Any] = {
 }
 
 
-ACTION_MAX_OUTPUT_TOKENS = 2_000
+# Room for ``MAX_ACTION_RESPONSE_ITEMS`` items. One with every schema key and an
+# ordinary title, description, and place is about 450 characters of JSON, or
+# 150 tokens at a cautious three characters each; 200 leaves room for longer
+# ones. An answer cut off here is unusable as a whole.
+ACTION_MAX_OUTPUT_TOKENS = 200 * MAX_ACTION_RESPONSE_ITEMS
 
 
 @dataclass(slots=True)
@@ -866,6 +873,22 @@ _MESSAGE_TRUNCATION_MARKER = "\n[message truncated at extraction byte limit]"
 _PROMPT_METADATA_MAX_BYTES = 1_024
 
 
+def _fenced_json(data: Any) -> str:
+    """Encode untrusted data so that no text in it can close or open a fence."""
+    encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    return encoded.replace("&", r"\u0026").replace("<", r"\u003c").replace(">", r"\u003e")
+
+
+def _prompt_timestamp(message: Mapping[str, Any]) -> str:
+    """Lead a message's time with its weekday, which "on Friday" is counted from."""
+    text = config.truncate_utf8(message.get("date_str", ""), 256, marker="…")
+    try:
+        sent = datetime.fromtimestamp(float(message["date_unix"]), config.TZ)
+    except (KeyError, TypeError, ValueError, OverflowError, OSError):
+        return text
+    return f"{sent:%A} {text}"
+
+
 def _format_bursts(burst_list: list[Burst]) -> str:
     """Render bursts as fenced JSON, with no attacker-controlled markup.
 
@@ -888,11 +911,7 @@ def _format_bursts(burst_list: list[Burst]) -> str:
                 {
                     "rowid": m.get("rowid"),
                     "is_context": bool(m.get("is_context", False)),
-                    "timestamp": config.truncate_utf8(
-                        m.get("date_str", ""),
-                        256,
-                        marker="…",
-                    ),
+                    "timestamp": _prompt_timestamp(m),
                     "sender": config.truncate_utf8(
                         m.get("sender", ""),
                         _PROMPT_METADATA_MAX_BYTES,
@@ -907,9 +926,7 @@ def _format_bursts(burst_list: list[Burst]) -> str:
                 for m in b.messages
             ],
         }
-        encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
-        encoded = encoded.replace("&", r"\u0026").replace("<", r"\u003c").replace(">", r"\u003e")
-        parts.append(f"<UNTRUSTED_BURST>\n{encoded}\n</UNTRUSTED_BURST>")
+        parts.append(f"<UNTRUSTED_BURST>\n{_fenced_json(data)}\n</UNTRUSTED_BURST>")
     return "\n".join(parts)
 
 
@@ -1125,11 +1142,12 @@ class ExtractionResponseError(ValueError):
     """The model response succeeded at the transport layer but was unusable."""
 
 
-class ExtractionItemError(ExtractionResponseError):
-    """A completed, well-formed response held an item that failed local validation.
+class ExtractionAnswerError(ExtractionResponseError):
+    """The model finished, but its answer for one trigger cannot be used.
 
-    Unlike a transport or provider failure, this is a property of the model's
-    answer for one trigger and tends to repeat on every retry.
+    It was cut off, refused, empty, malformed, or held an item that failed
+    local validation. Unlike a transport or provider failure, this is a
+    property of the message and tends to repeat on every retry.
     """
 
 
@@ -1139,24 +1157,33 @@ class ExtractionOutcome:
 
     # True when any burst could not be extracted, so the result is partial.
     failed: bool = False
-    # New-message rowids whose completed response held a locally invalid item.
+    # New-message rowids whose answer was accepted, and those whose answer
+    # cannot be used. A rowid in neither list got no answer in this run.
+    answered_trigger_rowids: list[int] = field(default_factory=list)
     unusable_trigger_rowids: list[int] = field(default_factory=list)
-    # True when those invalid items were the only failures in the run.
-    only_item_failures: bool = False
+    # True when unusable answers were the only failures in the run.
+    only_unusable_answers: bool = False
 
 
 def _response_output_text(response: Any) -> str:
-    """Validate a Responses API result and return its aggregated text."""
-    status = getattr(response, "status", None)
-    if status != "completed":
-        raise ExtractionResponseError("model response was not completed")
+    """Validate a Responses API result and return its aggregated text.
+
+    Raises :class:`ExtractionAnswerError` when the model answered unusably,
+    and the plain :class:`ExtractionResponseError` when the provider failed.
+    """
     if getattr(response, "error", None) is not None:
         raise ExtractionResponseError("model response reported an error")
-    if getattr(response, "incomplete_details", None) is not None:
-        raise ExtractionResponseError("model response was incomplete")
+    status = getattr(response, "status", None)
+    if status == "incomplete" or (
+        status == "completed" and getattr(response, "incomplete_details", None) is not None
+    ):
+        raise ExtractionAnswerError("model response was incomplete")
+    if status != "completed":
+        raise ExtractionResponseError("model response was not completed")
     content = getattr(response, "output_text", None)
     if not isinstance(content, str) or not content.strip():
-        raise ExtractionResponseError("model response text was empty")
+        # A refusal arrives as a completed response without output text.
+        raise ExtractionAnswerError("model response text was empty")
     return content
 
 
@@ -1165,17 +1192,17 @@ def _parse_action_items(response: Any) -> list[Mapping[str, Any]]:
     content = _response_output_text(response)
     try:
         parsed = json.loads(content)
-    except json.JSONDecodeError as e:
-        raise ExtractionResponseError("model response text was not JSON") from e
+    except (ValueError, RecursionError) as e:
+        raise ExtractionAnswerError("model response text was not JSON") from e
     if not isinstance(parsed, dict):
-        raise ExtractionResponseError("model response root must be an object")
+        raise ExtractionAnswerError("model response root must be an object")
     items = parsed.get("items")
     if not isinstance(items, list):
-        raise ExtractionResponseError("model response items must be an array")
+        raise ExtractionAnswerError("model response items must be an array")
     if len(items) > MAX_ACTION_RESPONSE_ITEMS:
-        raise ExtractionResponseError("model response returned too many items")
+        raise ExtractionAnswerError("model response returned too many items")
     if not all(isinstance(item, Mapping) for item in items):
-        raise ExtractionResponseError("model response item must be an object")
+        raise ExtractionAnswerError("model response item must be an object")
     return cast(list[Mapping[str, Any]], items)
 
 
@@ -1239,7 +1266,13 @@ def _create_bounded_response(
     """Issue one no-retry response within the remaining run budget."""
     if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
         raise TimeoutError("action extraction runtime budget exhausted")
-    return openai_client.without_retries(client, timeout_seconds).responses.create(**request)
+    try:
+        return openai_client.without_retries(client, timeout_seconds).responses.create(**request)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        # The SDK lets these out when the reply itself is cut off or garbled.
+        # That says nothing about the message, so it is a provider failure.
+        # ``from None``: the original error carries the reply's text.
+        raise ExtractionResponseError("provider reply was not valid JSON") from None
 
 
 def _extraction_disclosure_marker() -> Path:
@@ -1283,7 +1316,7 @@ def _parse_chunk_actions(items: Sequence[Mapping[str, Any]], burst: Burst) -> li
     for item in items:
         trigger_rowid = item.get("trigger_rowid")
         if type(trigger_rowid) is not int or trigger_rowid not in new_messages:
-            raise ExtractionItemError("item trigger_rowid did not identify a new message")
+            raise ExtractionAnswerError("item trigger_rowid did not identify a new message")
         trigger = new_messages[trigger_rowid]
         sender = _normalized_llm_text(
             trigger.get("sender", ""),
@@ -1301,7 +1334,7 @@ def _parse_chunk_actions(items: Sequence[Mapping[str, Any]], burst: Burst) -> li
             source_revision=_message_revision(trigger),
         )
         if action is None:
-            raise ExtractionItemError("item failed local validation")
+            raise ExtractionAnswerError("item failed local validation")
         # The provider may summarize content, but it cannot choose the
         # identity displayed in a side-effecting origin tag.
         action.sender = sender
@@ -1345,9 +1378,8 @@ def extract_actions(
     told to treat the contents as untrusted data. Bursts whose messages are
     all lookback context (``has_new=False``) are skipped before the LLM is
     called — there is no trigger to act on. Batch failures are isolated.
-    ``outcome``, when supplied, receives whether the run failed and which
-    triggers failed only because the model's completed answer was locally
-    invalid.
+    ``outcome``, when supplied, receives whether the run failed, which
+    triggers were answered, and which got an answer that cannot be used.
     """
     if outcome is None:
         outcome = ExtractionOutcome()
@@ -1386,7 +1418,7 @@ def extract_actions(
         "user_name": config.USER_NAME,
         "user_context": user_context,
         "kid_example": kid_example,
-        "current_time": datetime.now(config.TZ).strftime("%Y-%m-%d %H:%M %Z"),
+        "current_time": datetime.now(config.TZ).strftime("%A %Y-%m-%d %H:%M %Z"),
         "tz_name": config.TIMEZONE,
     }
 
@@ -1419,7 +1451,6 @@ def extract_actions(
         _extraction_disclosure_if_needed()
 
     all_actions: list[Action] = []
-    unusable_rowids: list[int] = []
     _reset_run_request_budget(runtime_seconds=config.ACTION_MAX_RUNTIME_SECONDS)
     had_failures = len(chunks) > config.ACTION_MAX_COMPLETION_REQUESTS_PER_RUN
     if had_failures:
@@ -1456,6 +1487,11 @@ def extract_actions(
             )
             break
 
+        trigger_rowids = [
+            message["rowid"]
+            for message in burst.messages
+            if not message.get("is_context", False) and type(message.get("rowid")) is int
+        ]
         try:
             if not _consume_request_budget():
                 had_failures = True
@@ -1474,15 +1510,12 @@ def extract_actions(
                 ),
             )
             all_actions.extend(_parse_chunk_actions(_parse_action_items(response), burst))
+            outcome.answered_trigger_rowids.extend(trigger_rowids)
 
-        except ExtractionItemError as e:
-            unusable_rowids.extend(
-                message["rowid"]
-                for message in burst.messages
-                if not message.get("is_context", False) and type(message.get("rowid")) is int
-            )
+        except ExtractionAnswerError as e:
+            outcome.unusable_trigger_rowids.extend(trigger_rowids)
             print(
-                f"  Warning: extraction returned an invalid item on burst {i} "
+                f"  Warning: extraction returned an unusable answer on burst {i} "
                 f"({_safe_extraction_error(e)}) — continuing",
                 file=sys.stderr,
             )
@@ -1496,20 +1529,21 @@ def extract_actions(
             )
             continue
 
-    outcome.unusable_trigger_rowids.extend(unusable_rowids)
-    outcome.only_item_failures = bool(unusable_rowids) and not had_failures
-    outcome.failed = had_failures or bool(unusable_rowids)
+    unusable = bool(outcome.unusable_trigger_rowids)
+    outcome.only_unusable_answers = unusable and not had_failures
+    outcome.failed = had_failures or unusable
     return _accept_extracted_actions(all_actions)
 
 
 def _build_bursts_with_context(messages: list[dict[str, Any]]) -> list[Burst]:
     """Attach context independently to each provisional same-chat burst.
 
-    Looking back only before a chat's oldest selected trigger loses short or
+    Looking only around a chat's oldest selected trigger loses short or
     outgoing bubbles near a later, distant trigger in that same chat. Group
-    selected triggers first, then perform the bounded local lookback for each
+    selected triggers first, then perform the bounded local lookup for each
     provisional burst and retain only the regrouped burst containing a new
-    trigger.
+    trigger. The lookup also covers what was said between the triggers and
+    after them: the person's own reply there can decline or move the plan.
     """
     result: list[Burst] = []
     provisional = bursts.group_into_bursts(
@@ -1519,22 +1553,22 @@ def _build_bursts_with_context(messages: list[dict[str, Any]]) -> list[Burst]:
     for new_burst in provisional:
         if not new_burst.has_new:
             continue
+        burst_messages = [dict(message) for message in new_burst.messages]
         context = bursts.fetch_burst_context(
             new_burst.chat_id,
             new_burst.oldest_ts,
             lookback_min=bursts.DEFAULT_LOOKBACK_MIN,
+            through_ts=burst_messages[-1]["date_unix"],
+            exclude_rowids=[message["rowid"] for message in burst_messages],
         )
-        burst_messages = [dict(message) for message in new_burst.messages]
         if any(message.get("context_truncated", False) for message in context):
             for message in burst_messages:
                 message["context_truncated"] = True
-        new_rowids = {message["rowid"] for message in burst_messages}
-        combined = [
-            *(message for message in context if message.get("rowid") not in new_rowids),
-            *burst_messages,
-        ]
         regrouped = bursts.group_into_bursts(
-            combined,
+            sorted(
+                [*context, *burst_messages],
+                key=lambda message: (message["date_unix"], message["rowid"]),
+            ),
             gap_min=bursts.DEFAULT_GAP_MIN,
         )
         result.extend(burst for burst in regrouped if burst.has_new)

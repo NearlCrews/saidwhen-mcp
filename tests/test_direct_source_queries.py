@@ -149,7 +149,7 @@ def test_revision_floor_is_the_oldest_mirrored_message_in_the_window(mirror, mon
     assert sync._revision_scan_floor_rowid(mirror, since_rowid=0, since_message_unix=5_000.0) == 0
 
 
-def _attachmentopen_chat_db(path) -> None:
+def _add_attachments(path) -> None:
     with sqlite3.connect(path) as conn:
         conn.executemany(
             "INSERT INTO attachment(ROWID,mime_type) VALUES(?,?)",
@@ -163,7 +163,7 @@ def _attachmentopen_chat_db(path) -> None:
 
 def test_attachment_metadata_is_batched_per_message_batch(chat_db, monkeypatch):
     add_messages(chat_db, [1, 2, 3, 4])
-    _attachmentopen_chat_db(chat_db)
+    _add_attachments(chat_db)
     monkeypatch.setattr(config, "CHAT_DB_READ_BATCH_SIZE", 2)
     with open_chat_db(chat_db) as raw:
         conn = _CountingConnection(raw)
@@ -180,7 +180,7 @@ def test_attachment_metadata_is_batched_per_message_batch(chat_db, monkeypatch):
 
 def test_attachment_metadata_fails_closed_on_missing_rows_and_item_limits(chat_db, monkeypatch):
     add_messages(chat_db, [1, 2, 3, 4])
-    _attachmentopen_chat_db(chat_db)
+    _add_attachments(chat_db)
     with open_chat_db(chat_db) as conn:
         with pytest.raises(RuntimeError, match="changed during the read"):
             sync._fetch_direct_attachment_metadata(conn, {1, 4})
@@ -192,7 +192,7 @@ def test_attachment_metadata_fails_closed_on_missing_rows_and_item_limits(chat_d
 
 def test_attachment_markers_survive_the_batched_lookup(chat_db):
     add_messages(chat_db, [1, 2, 3])
-    _attachmentopen_chat_db(chat_db)
+    _add_attachments(chat_db)
 
     with open_chat_db(chat_db) as conn:
         rows = {row["rowid"]: row for row in fetch_messages_direct(conn)}

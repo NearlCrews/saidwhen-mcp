@@ -291,7 +291,7 @@ def test_hybrid_without_embedding_returns_explicit_error(monkeypatch):
     monkeypatch.setattr(search.db, "get_conn", _FakeMirror)
 
     out = search.search_messages("any topic", mode="hybrid")
-    assert "successful query embedding" in out[0]["error"]
+    assert "requires OPENAI_API_KEY" in out[0]["error"]
     assert table.calls == []
 
 
@@ -310,6 +310,22 @@ def test_semantic_rows_are_validated_and_normalized():
     )
 
     assert rows[0]["chat_id"] == "1"
+
+
+def test_semantic_rows_written_under_a_larger_chunk_setting_stay_valid(monkeypatch):
+    """Lowering ``IMSG_CHUNK_MAX_CHARS`` leaves the stored chunks as they were."""
+    monkeypatch.setattr(search.config, "CHUNK_MAX_CHARS", 1_000)
+    row = {
+        "chunk_id": "chat-1:0",
+        "chat_id": "1",
+        "start_date_unix": 1.0,
+        "end_date_unix": 2.0,
+        "text": "x" * 1_001,
+    }
+
+    assert search._validate_lance_results([row])[0]["text"] == row["text"]
+    with pytest.raises(search._SearchBackendError, match="rebuild"):
+        search._validate_lance_results([{**row, "text": "x" * 1_000_001}])
 
 
 @pytest.mark.parametrize(

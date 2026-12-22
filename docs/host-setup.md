@@ -68,8 +68,9 @@ A LaunchAgent does not inherit your terminal's access. After
 2. Open System Settings → Privacy & Security → Full Disk Access, click **+**,
    press Command-Shift-G, paste that path, and add it. Make sure its switch
    is on.
-3. Rerun `./setup.sh --install-scheduler` to restart the agent, then read the
-   log:
+3. Rerun `./setup.sh --install-scheduler` to restart the agent. It waits up
+   to about 15 seconds for a running sync to stop, and exits with an error if
+   macOS still does not load the agent. Then read the log:
 
    ```bash
    tail -n 50 ~/Library/Logs/saidwhen/saidwhen-sync.log
@@ -123,19 +124,28 @@ tail -n 20 ~/Library/Logs/saidwhen/saidwhen-sync.log
 
 ## 6. File permissions
 
-The project sets these itself and refuses to run against looser ones:
+The project sets these itself:
 
 | Path | Mode | Set by |
 | --- | --- | --- |
-| `.env` | 0600 | `setup.sh`; every command refuses a symlinked, foreign-owned, or group/world-accessible file |
+| `.env` | 0600 | `setup.sh` |
 | `IMSG_DATA_DIR` (default `~/Library/Application Support/saidwhen`) | 0700, files 0600 | `setup.sh` and every run |
 | `IMSG_LOG_DIR` (default `~/Library/Logs/saidwhen`) | 0700, logs 0600 | `--install-scheduler` and each scheduled run |
 | `~/Library/LaunchAgents/local.saidwhen-*.plist` | 0600 | `--install-scheduler` |
 | Google tokens in `~/.config/saidwhen` | 0600 | `saidwhen-google login` |
 
+A run tightens a data, log, or token path that has looser modes, and refuses
+to use one that is a symlink or belongs to another user.
+
+`.env` is different: a command never changes it and never stops because of
+it. A `.env` that is a symlink, belongs to another user, or is readable by
+others is ignored as a whole with a warning, and the built-in defaults apply.
+Those include the default `IMSG_DATA_DIR`, so a command can then use, or
+start, a different archive than the one you configured.
+
 Two things are yours to do:
 
-- If you create `.env` by hand, run `chmod 600 .env`.
+- If you create or replace `.env` by hand, run `chmod 600 .env`.
 - When you install the Google OAuth client file, run the `chmod 700` and
   `chmod 600` commands shown in
   [Google Contacts and Calendar](google.md).

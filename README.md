@@ -227,7 +227,9 @@ Meaning-based search needs an embedding of every conversation chunk, which
 means sending message text to OpenAI. To turn it on, set `OPENAI_API_KEY` and
 `IMSG_ENABLE_SEMANTIC_INDEX=1` in `.env`, then run `.venv/bin/saidwhen-sync`
 in a terminal for the first upload. Each run embeds a bounded batch, so a
-large archive takes several runs and costs money.
+large archive takes several runs and costs money. If your MCP host entry sets
+`IMSG_ENABLE_SEMANTIC_INDEX=0`, as the one `./setup.sh` prints does, change it
+to `1` there too: the host's value wins over `.env`.
 
 Searches stay local unless the caller asks for `semantic` or `hybrid`. To
 make one of those the default, also set `IMSG_DEFAULT_SEARCH_MODE=hybrid`:

@@ -6,7 +6,8 @@
 set -euo pipefail
 umask 077
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# An exported CDPATH would make cd print the directory it finds.
+SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR"
 
 POSTINSTALL_MODE=1

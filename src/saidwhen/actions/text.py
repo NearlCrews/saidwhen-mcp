@@ -28,7 +28,8 @@ def _normalized_llm_text(
     """Validate and bound a model-emitted text field."""
     if not isinstance(value, str):
         return None
-    normalized = value.strip()
+    # JSON can spell half of a surrogate pair, which no UTF-8 store accepts.
+    normalized = value.encode("utf-8", "ignore").decode("utf-8").strip()
     if required and not normalized:
         return None
     return normalized[:max_len]

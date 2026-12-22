@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
+import subprocess
+import sys
 from pathlib import Path
 
 from tests._helpers import ROOT
@@ -127,6 +130,54 @@ def test_public_config_variables_are_present_in_env_example():
     )
 
     assert public_variables - documented == set()
+
+
+def _env_example_defaults() -> dict[str, str]:
+    """Return the commented settings that ``.env.example`` presents as defaults."""
+    defaults: dict[str, str] = {}
+    is_example = False
+    for line in (ROOT / ".env.example").read_text(encoding="utf-8").splitlines():
+        setting = re.fullmatch(r"# ([A-Z][A-Z0-9_]+)=(.*)", line)
+        if setting is None:
+            is_example = line.endswith("Example:")
+        elif not is_example:
+            defaults[setting[1]] = setting[2]
+    return defaults
+
+
+def _config_values(settings: dict[str, str]) -> dict[str, str]:
+    """Return every public constant of a fresh ``config`` import under ``settings``."""
+    script = (
+        "import json; from saidwhen import config;"
+        "print(json.dumps({name: repr(value) for name, value in vars(config).items()"
+        " if name.isupper() and not name.startswith('_')}))"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        env={
+            "HOME": "/nonexistent-test-home",
+            "PYTHONPATH": str(ROOT / "src"),
+            "IMSG_SKIP_DOTENV": "1",
+            # Set-valued constants print in the same order in both processes.
+            "PYTHONHASHSEED": "0",
+            "TZ": "UTC",
+            **settings,
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    assert result.stderr == ""
+    return json.loads(result.stdout)
+
+
+def test_env_example_shows_the_built_in_defaults():
+    defaults = _env_example_defaults()
+    assert "IMSG_DATA_DIR" in defaults
+    assert "IMSG_CALENDAR_ID" not in defaults
+
+    assert _config_values(defaults) == _config_values({})
 
 
 def test_historical_docs_do_not_offer_obsolete_executable_guidance():

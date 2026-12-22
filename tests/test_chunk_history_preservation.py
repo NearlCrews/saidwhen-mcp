@@ -16,7 +16,19 @@ import pytest
 
 from saidwhen import config, sync
 from saidwhen.store import db
-from tests._helpers import build_chunks, mirror_message
+from tests._chat_db_harness import (
+    BASE_APPLE_NS,
+    DAY_NS,
+    add_chat,
+    add_messages,
+    make_revision_sweep_due,
+)
+from tests._helpers import (
+    build_chunks,
+    make_lance_store,
+    mirror_message,
+    pending_vector_deletions,
+)
 
 _DAY = 86_400.0
 _PARTICIPANTS = "+15551234567"
@@ -224,12 +236,144 @@ def test_source_deletion_of_earliest_message_still_replaces_its_chunk(
     _assert_unique_indexes(mirror)
 
 
-def test_deletion_floor_survives_a_later_queue_merge(mirror):
-    db.queue_chunk_rebuilds(mirror, [1], reason="source_deletion", deleted_from={1: 500.0})
-    db.queue_chunk_rebuilds(mirror, [1], reason="contact_rename")
-    db.queue_chunk_rebuilds(mirror, [1], reason="source_deletion", deleted_from={1: 900.0})
+def _bodies(mirror, chat_id: int = 1) -> list[str]:
+    return [row[2] for row in _chunks(mirror, chat_id)]
 
-    assert db.chunk_rebuild_deletion_floors(mirror) == {1: 500.0}
+
+def _prune_to_history(mirror, chat_db, rowids: list[int]) -> None:
+    """Forget messages everywhere but in chunks, as an older version's pruning did."""
+    placeholders = ",".join("?" * len(rowids))
+    with sqlite3.connect(chat_db) as source:
+        source.execute(f"DELETE FROM message WHERE ROWID IN ({placeholders})", rowids)
+        source.execute(
+            f"DELETE FROM chat_message_join WHERE message_id IN ({placeholders})", rowids
+        )
+    mirror.execute(f"DELETE FROM messages WHERE rowid IN ({placeholders})", rowids)
+    mirror.commit()
+
+
+@pytest.fixture
+def interleaved(mirror, chat_db):
+    """History (rows 10 and 11) between mirrored messages, all a day apart."""
+    add_chat(chat_db, 2, "Work")
+    add_messages(chat_db, [1, 10, 11, 20])
+    sync.sync()
+    _prune_to_history(mirror, chat_db, [10, 11])
+    assert db.count_unregenerable_chunks(mirror) == 2
+    return chat_db
+
+
+@pytest.mark.parametrize("full", [False, True])
+def test_moved_message_takes_only_its_own_chunk_along(mirror, interleaved, full):
+    with sqlite3.connect(interleaved) as source:
+        source.execute("UPDATE chat_message_join SET chat_id=2 WHERE message_id=1")
+        source.execute(
+            "UPDATE message SET date_edited=? WHERE ROWID=1", (BASE_APPLE_NS + 30 * DAY_NS,)
+        )
+    make_revision_sweep_due()
+
+    sync.sync(full=full)
+
+    assert _bodies(mirror) == ["message 10", "message 11", "message 20"]
+    assert _bodies(mirror, 2) == ["message 1"]
+    _assert_unique_indexes(mirror)
+
+
+def test_deleted_message_takes_only_its_own_chunk_along(mirror, interleaved, monkeypatch):
+    monkeypatch.setattr(config, "MAX_SOURCE_DELETE_FRACTION", 1.0)
+    with sqlite3.connect(interleaved) as source:
+        source.execute("DELETE FROM message WHERE ROWID=1")
+
+    assert sync.main(["--reconcile-source", "--apply-source-deletions"]) == 0
+
+    assert _bodies(mirror) == ["message 10", "message 11", "message 20"]
+
+
+@pytest.mark.parametrize("full", [False, True])
+def test_redated_message_leaves_no_text_at_its_old_time(mirror, interleaved, full):
+    with sqlite3.connect(interleaved) as source:
+        source.execute(
+            "UPDATE message SET date=?,text='edited body',date_edited=? WHERE ROWID=1",
+            (BASE_APPLE_NS + 25 * DAY_NS, BASE_APPLE_NS + 30 * DAY_NS),
+        )
+    make_revision_sweep_due()
+
+    sync.sync(full=full)
+
+    assert _bodies(mirror) == ["message 10", "message 11", "message 20", "edited body"]
+    _assert_unique_indexes(mirror)
+
+
+def test_late_message_inside_history_keeps_older_messages_indexed(mirror, interleaved):
+    """Rebuilt chunks follow history by index, so index order is not time order."""
+    with sqlite3.connect(interleaved) as source:
+        source.execute("UPDATE chat SET display_name='Renamed' WHERE ROWID=1")
+    sync.sync()
+    assert _bodies(mirror) == ["message 10", "message 11", "message 1", "message 20"]
+    add_messages(interleaved, [30], offset_ns=-19 * DAY_NS)
+
+    sync.sync()
+
+    assert _bodies(mirror) == ["message 10", "message 1", "message 30", "message 20"]
+
+
+def test_redated_message_keeps_the_older_rest_of_its_chunk_indexed(mirror, chat_db):
+    minute_ns = 60 * 10**9
+    add_messages(chat_db, [1], offset_ns=-DAY_NS + 10 * minute_ns)
+    sync.sync()
+    _prune_to_history(mirror, chat_db, [1])
+    add_messages(chat_db, [2], offset_ns=-2 * DAY_NS + 2 * minute_ns)
+    add_messages(chat_db, [3], offset_ns=-3 * DAY_NS + 20 * minute_ns)
+    sync.sync()
+    # Messages 2 and 3 share a chunk numbered after the history it spans.
+    assert _bodies(mirror) == ["message 1", "message 3"]
+    with sqlite3.connect(chat_db) as source:
+        source.execute(
+            "UPDATE message SET date=?,date_edited=? WHERE ROWID=3",
+            (BASE_APPLE_NS + 10 * minute_ns, BASE_APPLE_NS + DAY_NS),
+        )
+
+    sync.sync()
+
+    documents = [row[0] for row in mirror.execute("SELECT document FROM chunks")]
+    assert len(documents) == 1
+    assert "message 2" in documents[0]
+    assert "message 3" in documents[0]
+
+
+def test_deletion_commits_without_its_chunk_or_vector(mirror, interleaved):
+    """A run that dies before the rebuild must not leave deleted text indexed."""
+    make_lance_store()
+    chunk_id = next(row[1] for row in _chunks(mirror) if row[2] == "message 1")
+    with sqlite3.connect(interleaved) as source:
+        source.execute("DELETE FROM message WHERE ROWID=1")
+        sync.reconcile_source_rows(source, mirror, apply_deletions=True, allow_mass_delete=True)
+
+    mirror.rollback()
+
+    assert _bodies(mirror) == ["message 10", "message 11", "message 20"]
+    assert pending_vector_deletions(mirror) == [chunk_id]
+    assert db.pending_chunk_rebuild_chat_ids(mirror) == [1]
+
+
+def test_queued_floor_of_an_older_version_replaces_only_its_own_chunk(mirror, interleaved):
+    """Older versions queued a deletion's time and left its chunk for the rebuild."""
+    deleted_at = mirror.execute("SELECT date_unix FROM messages WHERE rowid=1").fetchone()[0]
+    _prune_to_history(mirror, interleaved, [1])
+    mirror.execute(
+        "INSERT INTO chunk_rebuild_queue(chat_id,reason,queued_unix,deleted_from_unix) "
+        "VALUES(1,'source_deletion',1.0,?)",
+        (deleted_at,),
+    )
+    # A later queue entry for the same chat must not hide the deletion.
+    db.queue_chunk_rebuilds(mirror, [1], reason="contact_rename")
+    mirror.commit()
+    assert db.chunk_rebuild_deletion_floors(mirror) == {1: deleted_at}
+
+    sync.sync()
+
+    assert _bodies(mirror) == ["message 10", "message 11", "message 20"]
+    assert not db.has_pending_chunk_rebuilds(mirror)
 
 
 def test_queue_migration_adds_deletion_floor_idempotently():
@@ -258,23 +402,18 @@ def test_purge_keeps_history_newer_than_the_cutoff(mirror):
     _assert_unique_indexes(mirror)
 
 
-def test_message_moved_out_of_chat_is_removed_from_its_old_chunk(mirror):
+def test_message_moved_out_of_chat_is_removed_from_its_old_chunk(mirror, chat_db):
     """The old chat may have no mirrored message left; its chunk is not history."""
-    _seed(mirror, history=[], current=[CURRENT[0]])
-    moved = dict(CURRENT[0], chat_id=2)
-    db.upsert_chat(mirror, 2, "guid-2", "Other", _PARTICIPANTS)
-    db.upsert_messages(mirror, [moved])
-    mirror.commit()
+    add_chat(chat_db, 2, "Other")
+    add_messages(chat_db, [1])
+    sync.sync()
+    with sqlite3.connect(chat_db) as source:
+        source.execute("UPDATE chat_message_join SET chat_id=2 WHERE message_id=1")
 
-    sync._rebuild_synced_chunks(
-        mirror,
-        [{**moved, "_prior_chat_id": 1, "_prior_date_unix": moved["date_unix"]}],
-        {},
-        full=False,
-    )
+    sync.sync(full=True)
 
     assert _chunks(mirror, 1) == []
-    assert [row[2] for row in _chunks(mirror, 2)] == ["current three"]
+    assert _bodies(mirror, 2) == ["message 1"]
 
 
 def test_late_message_older_than_history_keeps_that_history(mirror):

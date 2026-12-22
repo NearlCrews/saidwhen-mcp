@@ -156,6 +156,14 @@ def _load_private_dotenv(path: Path) -> None:
         )
         return
     for key, value in values.items():
+        if not key or "=" in key:
+            # ``os.environ`` raises on such a name. It may be a misplaced
+            # quote around a private value, so it is not shown.
+            print(
+                f"Warning: skipping an invalid setting name in {label}.",
+                file=sys.stderr,
+            )
+            continue
         if value is not None:
             os.environ.setdefault(key, value)
 
@@ -246,6 +254,18 @@ def _project_path(raw: str) -> Path:
     return path if path.is_absolute() else ROOT_DIR / path
 
 
+def path_setting(name: str, raw: str) -> Path:
+    """Expand the path setting ``name``, or stop the program.
+
+    ``~user`` for an account this Mac does not have cannot be expanded. Any
+    fallback would read, or start building, a different archive.
+    """
+    try:
+        return _project_path(raw)
+    except RuntimeError:
+        raise SystemExit(f"ERROR: {name} names a home directory that cannot be found.") from None
+
+
 def _env_text(name: str, default: str) -> str:
     """Return a nonblank environment value, otherwise ``default``."""
     value = os.getenv(name)
@@ -316,20 +336,27 @@ def _choice(name: str, default: str, choices: tuple[str, ...]) -> str:
 
 
 def _optional_secret(name: str) -> str | None:
-    """Normalize an absent/whitespace-only secret to ``None``."""
+    """Load a secret sent as an HTTP header; ``None`` when absent or unusable."""
     value = os.getenv(name, "").strip()
-    return value or None
+    if value.isascii() and value.isprintable():
+        return value or None
+    print(
+        f"Warning: {name} contains characters an API key cannot have, such as "
+        "curly quotes or a line break; ignoring it",
+        file=sys.stderr,
+    )
+    return None
 
 
 # ---------------------------------------------------------------------------
 # Core paths
 # ---------------------------------------------------------------------------
 
-DATA_DIR = _project_path(_env_text("IMSG_DATA_DIR", str(DATA_DIR_DEFAULT)))
-CHAT_DB = Path(_env_text("IMSG_CHAT_DB", "~/Library/Messages/chat.db")).expanduser()
+DATA_DIR = path_setting("IMSG_DATA_DIR", _env_text("IMSG_DATA_DIR", str(DATA_DIR_DEFAULT)))
+CHAT_DB = path_setting("IMSG_CHAT_DB", _env_text("IMSG_CHAT_DB", "~/Library/Messages/chat.db"))
 # Scheduler logs. ``scripts/scheduler.sh`` writes the resolved directory into
 # each LaunchAgent, so a change applies when the schedulers are reinstalled.
-LOG_DIR = _project_path(_env_text("IMSG_LOG_DIR", "~/Library/Logs/saidwhen"))
+LOG_DIR = path_setting("IMSG_LOG_DIR", _env_text("IMSG_LOG_DIR", "~/Library/Logs/saidwhen"))
 # Where ``scripts/scheduler.sh`` installs the sync LaunchAgent; the label is
 # the one in ``launchd/local.saidwhen-sync.plist.template``.
 SYNC_LAUNCH_AGENT_LABEL = "local.saidwhen-sync"
@@ -466,7 +493,8 @@ def truncate_utf8(value: object, max_bytes: int, *, marker: str = "") -> str:
     text = str(value or "")
     encoded = text.encode("utf-8", errors="replace")
     if len(encoded) <= max_bytes:
-        return text
+        # Not ``text``: a lone surrogate in it is only replaced in ``encoded``.
+        return encoded.decode("utf-8")
     marker_bytes = marker.encode("utf-8", errors="replace")
     if len(marker_bytes) >= max_bytes:
         return marker_bytes[:max_bytes].decode("utf-8", errors="ignore")

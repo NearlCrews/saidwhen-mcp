@@ -30,6 +30,9 @@ def test_revision_overlap_uses_the_shared_threshold(monkeypatch):
     monkeypatch.setattr(config, "IMSG_REVISION_OVERLAP_HOURS", 1)
     threshold = int(config.APPLE_NS_THRESHOLD)
     assert config.APPLE_NS_THRESHOLD == 1e11
+    # Read as seconds, the threshold is thousands of years ahead, and a stamp
+    # in the future is clamped to now.
+    monkeypatch.setattr(sync.time, "time", lambda: float(apple_to_unix(threshold)))
 
     # At the threshold the watermark is seconds: subtract 3600 s.
     assert sync._apple_revision_overlap_cutoff(threshold) == threshold - 3600

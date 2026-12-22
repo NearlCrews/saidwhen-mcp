@@ -8,6 +8,7 @@ persisted payload, and uncertain or superseded outcomes stop for review.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import sqlite3
@@ -18,6 +19,7 @@ from typing import Any
 
 from saidwhen.actions.extraction import MAX_ACTION_RESPONSE_ITEMS, Action, _message_revision
 from saidwhen.actions.text import _sanitize_arg
+from saidwhen.store import db
 
 _MAX_PERSISTED_ACTION_JSON_CHARS = 16_384
 
@@ -29,7 +31,7 @@ _MAX_EXTERNAL_ID_CHARS = 512
 
 
 # ``action_type`` of a payload-free review row standing in for a trigger whose
-# model answer never passed local validation. It never represents a write.
+# model answers could not be used. It never represents a write.
 _UNEXTRACTED_ACTION_TYPE = "unextracted"
 
 
@@ -215,18 +217,19 @@ def _load_action_record(
     ).fetchone()
     if row is None:
         return None
-    if row["payload_truncated"]:
-        raise RuntimeError("persisted action payload exceeds its safety limit")
     persisted_key = row["candidate_key"] or row["fingerprint"]
     payload_json = row["payload_json"]
-    action = (
-        _deserialize_action_payload(
-            payload_json,
-            expected_candidate_key=persisted_key,
-        )
-        if payload_json
-        else None
-    )
+    action: Action | None = None
+    if payload_json and not row["payload_truncated"]:
+        # A stored item can stop validating later, for example after a limit
+        # in the configuration is lowered. Without its payload the caller
+        # parks this one row for review; raising here would fail every other
+        # item of the batch on every run.
+        with contextlib.suppress(RuntimeError):
+            action = _deserialize_action_payload(
+                payload_json,
+                expected_candidate_key=persisted_key,
+            )
     return _ActionRecord(
         candidate_key=persisted_key,
         fingerprint=row["fingerprint"],
@@ -244,7 +247,7 @@ def _insert_action_candidate(
     """Insert one candidate without committing the caller's transaction."""
     candidate_key = _action_fingerprint(action)
     existing = _load_action_record(conn, candidate_key)
-    if existing is not None:
+    if existing is not None and existing.status != "superseded":
         return existing, False
     # Candidate identity gained an authoritative source revision after the
     # v9 migration. Older completed rows and aliases are intentionally
@@ -257,7 +260,7 @@ def _insert_action_candidate(
     )
     if legacy_candidate_key != candidate_key:
         legacy = _load_action_record(conn, legacy_candidate_key)
-        if legacy is not None:
+        if legacy is not None and legacy.status != "superseded":
             conn.execute(
                 """
                 INSERT OR IGNORE INTO action_candidate_aliases
@@ -270,6 +273,12 @@ def _insert_action_candidate(
             if linked is None:
                 raise RuntimeError("legacy action candidate alias failed")
             return linked, False
+    # A superseded row was retired before any write was attempted, so a fresh
+    # answer may take its key.
+    conn.execute(
+        "DELETE FROM action_log WHERE candidate_key = ? AND status = 'superseded'",
+        (candidate_key,),
+    )
     cursor = conn.execute(
         """
         INSERT INTO action_log
@@ -450,34 +459,38 @@ def _freeze_trigger_snapshot(
     trigger_rowid: int,
     actions: Sequence[Action],
     *,
-    refreshed: bool,
     revision: int | None,
 ) -> list[str]:
     """Persist a trigger's first accepted candidate list inside the caller's transaction.
 
-    A pre-snapshot candidate can exist only from an older version.
-    Conservatively freeze that existing set rather than
-    mixing it with fresh model output whose ordinals may have shifted.
+    A candidate that still has its payload can lack a snapshot only when an
+    older version wrote it. Conservatively freeze that existing set rather
+    than mixing it with fresh model output whose ordinals may have shifted.
+
+    Otherwise earlier rows mean the trigger was edited after an earlier
+    answer, which cleared their payloads. A row the edit retired before any
+    write is ignored; any other one is a write that was made or may have
+    been, so the new candidates wait for review.
     """
-    keys: list[str] = []
-    refreshed_write_requires_review = False
-    if not refreshed:
-        keys = [
-            str(row["candidate_key"])
-            for row in conn.execute(
-                """
-                SELECT candidate_key
-                FROM action_log
-                WHERE trigger_rowid = ? AND candidate_key IS NOT NULL
-                ORDER BY action_type, candidate_ordinal, candidate_key
-                LIMIT ?
-                """,
-                (trigger_rowid, MAX_ACTION_RESPONSE_ITEMS + 1),
-            )
-            if row["candidate_key"]
-        ]
-    else:
-        refreshed_write_requires_review = (
+    keys = [
+        str(row["candidate_key"])
+        for row in conn.execute(
+            """
+            SELECT candidate_key
+            FROM action_log
+            WHERE trigger_rowid = ? AND candidate_key IS NOT NULL
+              AND payload_json IS NOT NULL AND status != 'superseded'
+            ORDER BY action_type, candidate_ordinal, candidate_key
+            LIMIT ?
+            """,
+            (trigger_rowid, MAX_ACTION_RESPONSE_ITEMS + 1),
+        )
+        if row["candidate_key"]
+    ]
+    if len(keys) > MAX_ACTION_RESPONSE_ITEMS:
+        raise RuntimeError("too many existing action candidates")
+    if not keys:
+        earlier_write_possible = (
             conn.execute(
                 """
                 SELECT 1
@@ -494,13 +507,10 @@ def _freeze_trigger_snapshot(
             ).fetchone()
             is not None
         )
-    if len(keys) > MAX_ACTION_RESPONSE_ITEMS:
-        raise RuntimeError("too many existing action candidates")
-    if not keys:
         for action in actions:
             lookup_key = _action_fingerprint(action)
             _insert_action_candidate(conn, action)
-            if refreshed_write_requires_review:
+            if earlier_write_possible:
                 conn.execute(
                     """
                     UPDATE action_log
@@ -578,7 +588,6 @@ def _reserve_action_batches(
                     conn,
                     trigger_rowid,
                     plan.grouped[trigger_rowid],
-                    refreshed=trigger_rowid in plan.refreshed,
                     revision=plan.revisions.get(trigger_rowid),
                 )
             snapshot_keys.append((trigger_rowid, keys))
@@ -612,7 +621,7 @@ def _park_unextracted_triggers(
     trigger_revisions: Mapping[int, int],
     reasons: Mapping[int, str],
 ) -> list[int]:
-    """Freeze a review-only snapshot for triggers the model cannot answer validly.
+    """Freeze a review-only snapshot for triggers the model cannot answer usably.
 
     Each trigger gets one payload-free ``needs_review`` row and a snapshot
     naming only that row, so the scanner can move past it while the trigger
@@ -688,6 +697,93 @@ def _park_unextracted_triggers(
     return parked
 
 
+def _frozen_triggers(
+    conn: sqlite3.Connection,
+    trigger_revisions: Mapping[int, int],
+) -> tuple[set[int], set[int]]:
+    """Split triggers that have a snapshot into ``(settled, stale)``.
+
+    A settled trigger's accepted candidates are frozen for its current
+    revision: the ledger alone decides what happens to them, so the message
+    need not be read or sent again. A stale snapshot belongs to another
+    revision, or names a candidate an edit retired. A snapshot from before
+    revisions were recorded is taken as current; the scan of edited messages
+    replaces it when its message changes.
+    """
+    settled: set[int] = set()
+    stale: set[int] = set()
+    for trigger_rowid, revision in trigger_revisions.items():
+        row = conn.execute(
+            "SELECT candidate_keys_json FROM action_extraction_batches WHERE trigger_rowid = ?",
+            (trigger_rowid,),
+        ).fetchone()
+        if row is None:
+            continue
+        snapshot = _decode_action_snapshot(row["candidate_keys_json"])
+        records = (_load_action_record(conn, key) for key in snapshot.keys)
+        current = snapshot.source_revision in (None, revision) and not any(
+            record is not None and record.status == "superseded" for record in records
+        )
+        (settled if current else stale).add(trigger_rowid)
+    return settled, stale
+
+
+@dataclass(slots=True, frozen=True)
+class _QueuedAction:
+    """An accepted action that no live run has settled yet."""
+
+    candidate_key: str
+    # When its trigger's answer was frozen; ``None`` when that is not on record.
+    queued_unix: float | None
+
+
+def _queued_actions(conn: sqlite3.Connection, *, limit: int) -> list[_QueuedAction]:
+    """Return unsettled actions, the longest untried first.
+
+    :func:`_note_delivery_failure` moves a failed one to the back, so with
+    more of them than ``limit`` every one still gets its turn. The queue time
+    is the older of the two records of it: an upgrade that added snapshots to
+    existing rows stamped them with the time of the upgrade.
+    """
+    return [
+        _QueuedAction(
+            candidate_key=str(row["candidate_key"]),
+            queued_unix=None if row["queued_unix"] is None else float(row["queued_unix"]),
+        )
+        for row in conn.execute(
+            """
+            SELECT substr(log.candidate_key,1,?) AS candidate_key,
+                   MIN(batch.updated_unix, log.updated_unix) AS queued_unix
+            FROM action_log AS log
+            LEFT JOIN action_extraction_batches AS batch
+              ON batch.trigger_rowid = log.trigger_rowid
+            WHERE log.status IN ('reserved', 'attempting', 'pending')
+              AND log.candidate_key IS NOT NULL
+            ORDER BY log.updated_unix ASC, log.candidate_key ASC
+            LIMIT ?
+            """,
+            (_MAX_LEDGER_KEY_CHARS, limit),
+        )
+    ]
+
+
+def _note_delivery_failure(conn: sqlite3.Connection, fingerprint: str) -> None:
+    """Move a still-unsettled action behind the others waiting for delivery."""
+    try:
+        conn.execute(
+            """
+            UPDATE action_log
+            SET updated_unix = ?
+            WHERE candidate_key = ? AND status IN ('reserved', 'attempting', 'pending')
+            """,
+            (time.time(), fingerprint),
+        )
+        conn.commit()
+    except sqlite3.Error:
+        conn.rollback()
+        raise
+
+
 def _mark_action_attempting(
     conn: sqlite3.Connection,
     fingerprint: str,
@@ -708,6 +804,56 @@ def _mark_action_attempting(
     except (sqlite3.Error, RuntimeError):
         conn.rollback()
         raise
+
+
+def _unclaimed_reminder(
+    conn: sqlite3.Connection,
+    action: Action,
+    reminder_ids: Sequence[str],
+) -> str | None:
+    """Pick the reminder that can only be ``action``'s from equal-looking ones.
+
+    One message can yield several reminders with the same title and notes
+    ("the 10th and the 17th"). An id recorded for another action is not this
+    one's. ``None`` means every id is, so this action was never written.
+    Raises ``LookupError`` when an unrecorded one may belong to a sibling
+    whose own id was never learned.
+    """
+    ids_sql, ids = db.sql_in_list(list(reminder_ids))
+    recorded = {
+        row["external_id"]
+        for row in conn.execute(
+            f"SELECT external_id FROM action_log WHERE external_id IN {ids_sql}", ids
+        )
+    }
+    unclaimed = [reminder_id for reminder_id in reminder_ids if reminder_id not in recorded]
+    if not unclaimed:
+        return None
+    siblings = conn.execute(
+        """
+        SELECT substr(payload_json,1,?) AS payload_json
+        FROM action_log
+        WHERE trigger_rowid = ? AND action_type IN ('reminder', 'todo')
+          AND NOT (action_type = ? AND candidate_ordinal = ?)
+          AND status IN ('created', 'attempting', 'pending', 'needs_review')
+          AND external_id IS NULL
+        LIMIT ?
+        """,
+        (
+            _MAX_PERSISTED_ACTION_JSON_CHARS,
+            action.trigger_rowid,
+            action.type,
+            action.candidate_ordinal,
+            MAX_ACTION_RESPONSE_ITEMS,
+        ),
+    ).fetchall()
+    for sibling in siblings:
+        payload = _payload_object(sibling["payload_json"])
+        title = payload.get("title") if payload is not None else None
+        # Reminders compares names without case, so this does too.
+        if not isinstance(title, str) or title.casefold() == action.title.casefold():
+            raise LookupError("a sibling action may own the reminder")
+    return unclaimed[0]
 
 
 def _mark_action_created(

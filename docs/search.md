@@ -85,11 +85,34 @@ are handled, is in
 | `auto` (default) | The owner's default mode | That of the mode it runs |
 
 **Local.** Pass 1 to 4 distinctive keywords. The query uses FTS5 syntax
-(quoted phrases, `OR`, `prefix*`) and first requires every keyword. When
-nothing matches, it is retried once with any keyword that is not a filler
-word, and the result reports `query_strategy: "any_terms"`; anything the
-query excluded with `NOT` stays excluded. The strategy depends only on
-whether the exact query has any match, so every page of one query is stable.
+(quoted phrases, `OR`, `NOT`, `prefix*`). The result's `query_strategy` says
+how it was read:
+
+| `query_strategy` | What matched |
+| --- | --- |
+| `exact` | The query as written; every keyword is required. |
+| `all_terms` | The punctuation in the query is not valid FTS5 syntax (`Luigi's`, `wi-fi`, `3:30`), so each word was quoted. Every keyword is still required, and quoted phrases, `AND`, `OR`, `NOT`, parentheses, and a trailing `*` keep their meaning. |
+| `any_terms` | No message has every keyword, so any keyword that is not a filler word counts. |
+
+What a query excludes with `NOT` stays excluded in every retry. A query with
+`NOT` is not retried at all when it is unclear what `NOT` covers: an
+unbalanced parenthesis or quote, a `NEAR` group, or a word followed by a
+colon (a column filter in FTS5). `-word` does not exclude; use `NOT`. The
+strategy depends only on the query and its filters, never on the page, so
+every page of one query is stable.
+
+Messages come before tapback reactions (`is_reaction`), which quote the
+message they answer. A reaction is still listed because it can hold the only
+copy of a message that is no longer archived.
+
+Two kinds of text cannot be matched as you might expect, because the index
+stores runs of letters and digits:
+
+- An emoji is not indexed, so a query of only emoji finds nothing. Search for
+  a word near it.
+- Chinese, Japanese, and Korean text is indexed as whole runs between spaces
+  and punctuation. `東京` does not find `東京タワー`; `東京*` finds a run that
+  starts with it, and nothing finds the middle of a run.
 
 **Semantic and hybrid.** These need semantic indexing
 ([README](../README.md#semantic-search-opt-in)) and a complete, healthy
@@ -116,16 +139,18 @@ Every successful result is a JSON object. The fields a caller should read:
 | --- | --- |
 | `results`, `count` | The rows of this page and how many there are. |
 | `has_more` | True when more rows exist beyond this page. |
-| `next_offset` | The `offset` for the next page; null when there is none. Offset-paged tools also echo the request's `offset`. `get_conversation` pages with `next_cursor` instead, passed back as `cursor`. |
+| `next_offset` | The `offset` for the next page; null when there is none or when it would pass the largest offset (see `pagination_truncated`). Offset-paged tools also echo the request's `offset`. `get_conversation` pages with `next_cursor` instead, passed back as `cursor`. |
 | `effective_mode` | The mode that produced a `search_messages` result: `local`, `semantic`, or `hybrid`. |
-| `external_api_used` | True when this call sent the query text for embedding, including when the result then came from local search. False for every other tool and for `local` searches. |
+| `external_api_used` | True when this call sent the query text for embedding, including when the result then came from local search. False for every other tool and for `local` searches. An error result has it, as true, only when the query was sent before the search failed. |
 | `contact` | The person a `contact` argument resolved to: `name`, `match` (the tier above), and `former_name`. Present on `search_messages` only when a `contact` was given. |
 | `fallback` | Present only when a search that named no mode answered its first page from local search because semantic search was unavailable. To page further, pass `mode="local"` with `offset=next_offset`. |
-| `query_strategy` | `any_terms` when a local search matched on any keyword instead of all of them. |
+| `query_strategy` | On local hits, how the query was read: `exact`, `all_terms`, or `any_terms` (see [Modes](#modes)). |
+| `is_reaction` | On local hits, true for a tapback reaction. Reactions are listed after every message. |
 | `hint` | On an empty first search page, how to retry. |
-| `max_offset`, `pagination_truncated` | Semantic and hybrid only. `max_offset` is the deepest offset that mode can page to. Once the next page would pass it, `next_offset` is null and `pagination_truncated` says the result window cap was reached: narrow the query, dates, or contact, or use `mode="local"`. |
+| `pagination_truncated` | More rows exist, but the next page would pass the largest offset: 100,000, or `max_offset` in semantic and hybrid mode. `next_offset` is null. Narrow the query, dates, or contact; a semantic or hybrid search can also use `mode="local"`. |
+| `max_offset` | Semantic and hybrid only: the largest offset that mode can page to. |
 | `chat_id`, `message_id` | On each search hit: the chat it belongs to and, for local hits, the message. `get_conversation` accepts the `chat_id` to read exactly that chat, group chats included, with `contact` naming someone in it. |
-| `body_truncated` | A message body was shortened because the whole page would exceed the response size cap; a smaller `limit` returns it whole. |
+| `body_truncated` | A message body was shortened. If the whole page would exceed the response size cap, a smaller `limit` returns more of it. No call returns more than 16,000 UTF-8 bytes of one body: 16,000 plain English characters, fewer in other scripts. |
 | `*_truncated` | A nested list (candidates, addresses, aliases, attachment types) was cut at its cap. |
 
 A failed call returns an error object with a stable `code`; the codes and

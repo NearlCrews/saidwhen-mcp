@@ -8,6 +8,7 @@ import sqlite3
 import pytest
 
 from saidwhen import mcp_server
+from saidwhen.store import db
 
 
 @pytest.mark.parametrize(
@@ -57,6 +58,59 @@ def test_resolve_contact_backend_failure_is_static(monkeypatch, failure):
     assert "list_contacts" in out["error"]["try"]
     assert "/Users/private" not in json.dumps(out)
     assert "owned" not in json.dumps(out)
+
+
+_EVERY_TOOL = {
+    "search_failed": lambda: mcp_server.tool_search_messages("dinner"),
+    "conversation_failed": lambda: mcp_server.tool_get_conversation("Sam Example"),
+    "resolve_contact_failed": lambda: mcp_server.tool_resolve_contact("Sam Example"),
+    "stats_failed": lambda: mcp_server.tool_conversation_stats("Sam Example"),
+    "index_status_failed": mcp_server.tool_index_status,
+    "list_conversations_failed": mcp_server.tool_list_conversations,
+    "find_unreplied_failed": mcp_server.tool_find_unreplied,
+    "list_contacts_failed": mcp_server.tool_list_contacts,
+}
+
+
+@pytest.mark.parametrize("tool", _EVERY_TOOL.values(), ids=_EVERY_TOOL)
+def test_mirror_from_a_newer_version_asks_for_a_host_restart(mirror, tool):
+    mirror.execute("PRAGMA user_version=999")
+    db.close_conn()
+
+    error = tool()["error"]
+
+    assert error["code"] == "mirror_schema_too_new"
+    assert "restart the MCP host" in error["try"]
+
+
+@pytest.mark.parametrize(("code", "tool"), _EVERY_TOOL.items(), ids=_EVERY_TOOL)
+def test_backend_failure_logs_its_type_and_nothing_else(monkeypatch, capsys, code, tool):
+    secret = "/Users/private/imessages.db"
+
+    def fail():
+        raise sqlite3.DatabaseError(secret)
+
+    monkeypatch.setattr(db, "get_conn", fail)
+
+    out = tool()
+
+    captured = capsys.readouterr()
+    assert out["error"]["code"] == code
+    assert captured.err == f"Warning: {code} (DatabaseError)\n"
+    # Standard output carries the protocol.
+    assert captured.out == ""
+    assert secret not in json.dumps(out)
+
+
+def test_contacts_resource_asks_for_a_host_restart_after_an_upgrade(mirror, monkeypatch):
+    monkeypatch.setattr(mcp_server.config, "EXPOSE_CONTACT_RESOURCE", True)
+    mirror.execute("PRAGMA user_version=999")
+    db.close_conn()
+
+    out = mcp_server.resource_all_contacts()
+
+    assert out.startswith("# unavailable")
+    assert "restart the MCP host" in out
 
 
 @pytest.mark.parametrize(

@@ -82,13 +82,17 @@ from saidwhen.actions.ledger import (
     _calendar_event_id,
     _decode_action_snapshot,
     _deserialize_action_payload,
+    _frozen_triggers,
     _invalidate_action_triggers,
     _load_action_record,
     _mark_action_attempting,
     _mark_action_created,
     _mark_action_dismissed,
     _mark_action_needs_review,
+    _note_delivery_failure,
     _park_unextracted_triggers,
+    _queued_actions,
+    _QueuedAction,
     _reserve_action_batches,
     _serialize_action_payload,
 )
@@ -197,14 +201,25 @@ __all__ = [
 STATE_FILE = config.DATA_DIR / "scanner_state.json"
 
 
-# A trigger whose completed model answer fails local validation is retried on
-# this many consecutive scheduled runs, then parked for manual review so one
+# A trigger whose model answer cannot be used (cut off, refused, or invalid) is
+# asked again until this many answers in a row failed, then parked so one
 # unanswerable message cannot hold the watermark (and every later message)
 # forever.
 _MAX_UNUSABLE_RESPONSE_RUNS = 3
 
 
 _MAX_UNUSABLE_COUNT_ENTRIES = 200
+
+
+# An accepted action that could not be written waits in the ledger for a later
+# live run. A write long after the message, or for a day that is over, would
+# surprise the person, so it then goes to review instead.
+_QUEUE_MAX_AGE_DAYS = 7
+
+
+# Bounds the external calls one run spends on that queue. A failed action goes
+# to the back of it, so stuck ones cannot keep the others waiting.
+_QUEUED_ACTIONS_PER_RUN = 20
 
 
 def _valid_unusable_counts(value: object) -> dict[str, int]:
@@ -227,6 +242,12 @@ def _valid_unusable_counts(value: object) -> dict[str, int]:
         ):
             counts[key] = count
     return counts
+
+
+def _count_key(key: str) -> tuple[int, int]:
+    """Split a well-formed counter key into ``(rowid, revision)``."""
+    rowid, _, revision = key.partition(":")
+    return int(rowid), int(revision)
 
 
 # The append-only ROWID cursor and the composite edit/retraction cursor are
@@ -509,9 +530,9 @@ def _busy_lock_exit_code(args: argparse.Namespace) -> int:
             args.live,
             args.dry_run,
             args.lookback is not None,
-            bool(args.backfill),
+            args.backfill is not None,
             args.review_actions,
-            bool(args.resolve_action),
+            args.resolve_action is not None,
         )
     )
     return 75 if explicitly_requested else 0
@@ -528,11 +549,17 @@ def _validate_cli_args(
         parser.error("--review-limit must be from 1 to 100")
     if args.review_offset < 0:
         parser.error("--review-offset must be non-negative")
-    if args.resolve_action and not args.resolution:
+    # An empty value is usually an unset shell variable. Treating it as "not
+    # given" would start a full scan instead of the command that was asked for.
+    if args.backfill is not None and not args.backfill.strip():
+        parser.error("--backfill requires an event ID")
+    if args.resolve_action is not None and not args.resolve_action.strip():
+        parser.error("--resolve-action requires a candidate key")
+    if args.resolve_action is not None and not args.resolution:
         parser.error("--resolve-action requires --resolution")
-    if args.resolution and not args.resolve_action:
+    if args.resolution and args.resolve_action is None:
         parser.error("--resolution requires --resolve-action")
-    if (args.review_actions or args.resolve_action) and (args.live or args.dry_run):
+    if (args.review_actions or args.resolve_action is not None) and (args.live or args.dry_run):
         parser.error("review commands cannot be combined with --live or --dry-run")
 
 
@@ -543,11 +570,11 @@ def _resolve_dry_run(*, live_requested: bool, actions_enabled: bool) -> bool:
     return not live_requested
 
 
-# An uncertain outcome a person must settle: parked for review, or a
-# non-idempotent (Reminders) write interrupted mid-attempt.
-_REVIEWABLE_SQL = (
-    "(status='needs_review' OR (status='attempting' AND action_type!='calendar_event'))"
-)
+# An outcome a person may settle: parked for review, or a write that was
+# started and never confirmed. Live runs keep retrying the latter, so it is
+# listed for the case where a retry can never succeed.
+_REVIEWABLE_SQL = "status IN ('needs_review', 'attempting')"
+_UNCONFIRMED_WRITE_REASON = "write not confirmed yet; retried by live runs"
 
 
 def _list_action_reviews(*, limit: int, offset: int) -> int:
@@ -560,7 +587,7 @@ def _list_action_reviews(*, limit: int, offset: int) -> int:
         f"""
         SELECT substr(candidate_key,1,?) AS candidate_key,
                substr(fingerprint,1,?) AS fingerprint,
-               substr(action_type,1,32) AS action_type,
+               substr(action_type,1,32) AS action_type, status,
                substr(payload_json,1,?) AS payload_json,
                LENGTH(COALESCE(payload_json,''))>? AS payload_truncated,
                substr(review_reason,1,512) AS review_reason,updated_unix
@@ -601,6 +628,8 @@ def _list_action_reviews(*, limit: int, offset: int) -> int:
         # The stored reason is scanner-written status text (not message
         # content) and is what makes a parked row actionable at a glance.
         reason = _sanitize_arg(str(row["review_reason"] or ""), max_len=200)
+        if row["status"] == "attempting":
+            reason = _UNCONFIRMED_WRITE_REASON
         reason_part = f"  [{reason}]" if reason else ""
         print(
             f"  {key}  {action_type}  "
@@ -717,16 +746,39 @@ def _preview_restatement(
     return "skip"
 
 
+def _overdue_reason(action: Action, record: _ActionRecord, queued: _QueuedAction) -> str | None:
+    """Say why a queued action is too old to write unasked, or ``None``."""
+    now = time.time()
+    if queued.queued_unix is None:
+        overdue = "no record of when it was queued"
+    # ``abs``: a time far in the future is a wrong clock, not a fresh action.
+    elif abs(now - queued.queued_unix) > _QUEUE_MAX_AGE_DAYS * 86_400:
+        overdue = f"queued for more than {_QUEUE_MAX_AGE_DAYS} days"
+    elif (
+        action.date
+        and config.parse_calendar_date(action.date) < datetime.fromtimestamp(now, config.TZ).date()
+    ):
+        overdue = "its date passed while it was queued"
+    else:
+        return None
+    if record.status == "reserved":
+        return f"{overdue}; it was never written"
+    return f"{overdue}; an earlier attempt may have written it"
+
+
 def _gate_persisted_record(
     conn: sqlite3.Connection,
     action: Action | None,
     record: _ActionRecord,
+    *,
+    queued: _QueuedAction | None = None,
 ) -> _DeliveryGate:
     """Decide whether a reserved ledger record may cross the external boundary.
 
     Records exist only on the live path. Only ``"deliver"`` proceeds;
     ``"skip"`` leaves the record untouched for review or finality, and
-    ``"failed"`` marks the run as failed.
+    ``"failed"`` marks the run as failed. ``queued`` is given for an action
+    left from an earlier run, which must also not be overdue.
     """
     fingerprint = record.candidate_key
     if record.status in {"created", "dismissed"}:
@@ -739,9 +791,11 @@ def _gate_persisted_record(
         print("  Refusing action with an unknown persisted status.", file=sys.stderr)
         return "failed"
     if action is None:
-        parked = record.status == "needs_review" or _park_for_review(conn, fingerprint)
+        parked = record.status == "needs_review" or _park_for_review(
+            conn, fingerprint, "the stored item is unavailable or no longer valid"
+        )
         print(
-            "  Persisted action payload is unavailable; not retrying. "
+            "  Persisted action payload is unavailable or no longer valid; not retrying. "
             "Run saidwhen-actions --review-actions.",
             file=sys.stderr,
         )
@@ -762,7 +816,17 @@ def _gate_persisted_record(
             file=sys.stderr,
         )
         return "failed"
-    if action.type != "calendar_event" and record.status in {"attempting", "pending"}:
+    overdue = _overdue_reason(action, record, queued) if queued is not None else None
+    if overdue is not None:
+        print(
+            f"  Not writing {_private_log_value(action.title)}: {overdue}. "
+            "Run saidwhen-actions --review-actions.",
+            file=sys.stderr,
+        )
+        return "skip" if _park_for_review(conn, fingerprint, overdue) else "failed"
+    # A change to a reminder is only ever parked, so it needs nothing from Reminders.
+    writes_reminder = action.type != "calendar_event" and not action.change_type
+    if writes_reminder and record.status in {"attempting", "pending"}:
         # An earlier run stopped between starting this write and recording
         # its outcome. Reminders itself says which way it went.
         answered, existing = _looked_up_reminder(action)
@@ -802,7 +866,7 @@ def _gate_persisted_record(
     restated = _gate_restatement(conn, action, fingerprint)
     if restated != "deliver":
         return restated
-    if action.type != "calendar_event" and not reminder_sink_ready(action):
+    if writes_reminder and not reminder_sink_ready(action):
         # Still ``reserved``: the next run delivers it once Reminders answers.
         print(
             "  Reminders cannot be reached; left queued "
@@ -899,6 +963,62 @@ def _deliver_one_action(
     return 1, False
 
 
+def _deliver_record(
+    conn: sqlite3.Connection,
+    record: _ActionRecord,
+    *,
+    queued: _QueuedAction | None = None,
+) -> tuple[int, bool]:
+    """Gate and deliver one ledger record; returns ``(created_increment, failed)``."""
+    action = record.action
+    gate = _gate_persisted_record(conn, action, record, queued=queued)
+    if gate != "deliver" or action is None:
+        return 0, gate == "failed"
+    return _deliver_one_action(conn, action, record.candidate_key, dry_run=False)
+
+
+def _deliver_queued_actions() -> bool:
+    """Deliver what earlier live runs accepted but could not write.
+
+    The watermark moves on once a trigger's candidates are frozen, so this is
+    the only path that retries them. Every gate of a first delivery applies
+    again, and an overdue action is parked. Returns whether any failed; one
+    that fails never stops the others.
+    """
+    # No model call here: they are budgeted for this run's extraction. A
+    # queued plan change that would need a tie-break parks for review.
+    _reset_run_request_budget(runtime_seconds=0)
+    conn = db.get_conn()
+    try:
+        queued = _queued_actions(conn, limit=_QUEUED_ACTIONS_PER_RUN)
+    except sqlite3.Error as e:
+        print(f"  Could not read queued actions ({_safe_extraction_error(e)})", file=sys.stderr)
+        return True
+    if not queued:
+        return False
+    print(f"Retrying {len(queued)} action(s) queued by earlier runs...")
+    any_failed = False
+    for item in queued:
+        try:
+            record = _load_action_record(conn, item.candidate_key)
+            if record is None:
+                raise RuntimeError("queued action record was not found")
+            _created, failed = _deliver_record(conn, record, queued=item)
+        except (sqlite3.Error, OSError, RuntimeError, ValueError) as e:
+            print(
+                f"  Could not retry a queued action ({_safe_extraction_error(e)})", file=sys.stderr
+            )
+            failed = True
+        if not failed:
+            continue
+        any_failed = True
+        try:
+            _note_delivery_failure(conn, item.candidate_key)
+        except sqlite3.Error as e:
+            print(f"  Could not requeue an action ({_safe_extraction_error(e)})", file=sys.stderr)
+    return any_failed
+
+
 def _deliver_actions(
     actions: list[Action],
     *,
@@ -952,25 +1072,22 @@ def _deliver_actions(
     previewed: list[_PriorAction] = []
     for action, record in queued:
         if record is not None:
-            gate = _gate_persisted_record(action_conn, action, record)
-            fingerprint = record.candidate_key
-            if gate != "deliver" or action is None:
-                action_failed = action_failed or gate == "failed"
-                continue
-        else:
-            preview_key = _gate_preview_action(action_conn, action) if action is not None else None
-            if preview_key is None or action is None:
-                action_failed = True
-                continue
-            fingerprint = preview_key
-            gate = _preview_restatement(action_conn, action, fingerprint, previewed)
-            if gate != "deliver":
-                action_failed = action_failed or gate == "failed"
-                continue
-        increment, failed = _deliver_one_action(action_conn, action, fingerprint, dry_run=dry_run)
+            increment, failed = _deliver_record(action_conn, record)
+            created += increment
+            action_failed = action_failed or failed
+            continue
+        fingerprint = _gate_preview_action(action_conn, action) if action is not None else None
+        if fingerprint is None or action is None:
+            action_failed = True
+            continue
+        gate = _preview_restatement(action_conn, action, fingerprint, previewed)
+        if gate != "deliver":
+            action_failed = action_failed or gate == "failed"
+            continue
+        increment, failed = _deliver_one_action(action_conn, action, fingerprint, dry_run=True)
         created += increment
         action_failed = action_failed or failed
-        if record is None and increment and not failed:
+        if increment and not failed:
             prior = prior_from_action(action_conn, fingerprint, action)
             if prior is not None:
                 previewed.append(prior)
@@ -1016,6 +1133,35 @@ def _prepare_scan_revisions(
     return True
 
 
+def _triggers_to_extract(
+    messages: Sequence[dict[str, Any]],
+    *,
+    retire_stale: bool,
+) -> list[dict[str, Any]] | None:
+    """Return the messages whose answer is not frozen for their current revision.
+
+    The others need no model call: the ledger decides what happens to their
+    candidates, and another answer would be ignored. ``retire_stale`` clears
+    a snapshot of an earlier revision so that a new answer can be frozen.
+    ``None`` means the ledger could not be read or updated safely.
+    """
+    try:
+        conn = db.get_conn()
+        settled, stale = _frozen_triggers(
+            conn, {message["rowid"]: _message_revision(message) for message in messages}
+        )
+        if retire_stale:
+            _invalidate_action_triggers(conn, sorted(stale))
+    except (sqlite3.Error, RuntimeError, ValueError) as e:
+        print(
+            "Action extraction state could not be read safely "
+            f"({_safe_extraction_error(e)}); watermarks not advanced.",
+            file=sys.stderr,
+        )
+        return None
+    return [message for message in messages if message["rowid"] not in settled]
+
+
 def _settle_unusable_triggers(
     state: dict[str, Any],
     messages: Sequence[Mapping[str, Any]],
@@ -1023,35 +1169,24 @@ def _settle_unusable_triggers(
     *,
     extraction_failed: bool,
 ) -> bool:
-    """Count consecutive invalid model answers and park exhausted triggers.
+    """Count consecutive unusable model answers and park exhausted triggers.
 
-    A trigger that already has a frozen snapshot is settled: delivery replays
-    that snapshot and ignores this run's answer. Any other trigger whose
-    answer was locally invalid is retried until it has failed on
-    ``_MAX_UNUSABLE_RESPONSE_RUNS`` consecutive runs, then parked as a
-    review-only ledger row. Returns the extraction failure status that
-    remains: it clears only when invalid items were the run's sole failures
-    and every one of them is now settled or parked.
+    A trigger is asked again until ``_MAX_UNUSABLE_RESPONSE_RUNS`` answers in
+    a row could not be used, then parked as a review-only ledger row. A usable
+    answer clears its count; a run that got no answer for it leaves the count
+    alone. Returns the extraction failure status that remains: it clears only
+    when unusable answers were the run's sole failures and every one of them
+    is now parked.
     """
     previous = _valid_unusable_counts(state.get("unusable_response_counts"))
     counts: dict[str, int] = {}
     exhausted: dict[int, int] = {}
     reasons: dict[int, str] = {}
-    unsettled = False
+    unusable = dict.fromkeys(outcome.unusable_trigger_rowids)
     try:
-        conn = db.get_conn()
         by_rowid = {message["rowid"]: message for message in messages}
-        for rowid in dict.fromkeys(outcome.unusable_trigger_rowids):
-            message = by_rowid.get(rowid)
-            if message is None:
-                unsettled = True
-                continue
-            frozen = conn.execute(
-                "SELECT 1 FROM action_extraction_batches WHERE trigger_rowid = ?",
-                (rowid,),
-            ).fetchone()
-            if frozen is not None:
-                continue
+        for rowid in unusable:
+            message = by_rowid[rowid]
             revision = _message_revision(message)
             key = f"{rowid}:{revision}"
             count = previous.get(key, 0) + 1
@@ -1060,29 +1195,30 @@ def _settle_unusable_triggers(
                 continue
             exhausted[rowid] = revision
             reasons[rowid] = (
-                f"model output failed local validation {_MAX_UNUSABLE_RESPONSE_RUNS} times; "
+                f"the model gave no usable answer {_MAX_UNUSABLE_RESPONSE_RUNS} times; "
                 f"message sent {config.format_ts(float(message['date_unix']))}"
             )
         if exhausted:
-            _park_unextracted_triggers(conn, exhausted, reasons)
+            _park_unextracted_triggers(db.get_conn(), exhausted, reasons)
             print(
                 f"Parked {len(exhausted)} message(s) for manual review after "
-                f"{_MAX_UNUSABLE_RESPONSE_RUNS} invalid model responses. "
+                f"{_MAX_UNUSABLE_RESPONSE_RUNS} unusable model answers. "
                 "Run saidwhen-actions --review-actions.",
                 file=sys.stderr,
             )
     except (sqlite3.Error, RuntimeError, ValueError, KeyError, TypeError) as e:
         print(
-            f"  Could not settle invalid model responses ({_safe_extraction_error(e)})",
+            f"  Could not settle unusable model answers ({_safe_extraction_error(e)})",
             file=sys.stderr,
         )
         return True
+    unsettled = bool(counts)
+    answered = {*outcome.answered_trigger_rowids, *unusable}
+    counts |= {key: count for key, count in previous.items() if _count_key(key)[0] not in answered}
     if counts != previous:
         state["unusable_response_counts"] = counts
         save_state(state)
-    if counts or unsettled:
-        return True
-    return extraction_failed and not outcome.only_item_failures
+    return unsettled or (extraction_failed and not outcome.only_unusable_answers)
 
 
 @dataclass(slots=True, frozen=True)
@@ -1161,6 +1297,15 @@ def _advance_watermarks(
         state["last_revision_apple"] = scan_metadata.observed_max_revision_apple
         state["last_revision_rowid"] = scan_metadata.observed_max_revision_rowid
         state["revision_watermark_initialized"] = True
+    # A message behind both cursors is settled or gone, so nothing will clear
+    # its count later.
+    passed = (state.get("last_revision_apple", 0), state.get("last_revision_rowid", 0))
+    state["unusable_response_counts"] = {
+        key: count
+        for key, count in _valid_unusable_counts(state.get("unusable_response_counts")).items()
+        for rowid, revision in (_count_key(key),)
+        if rowid > state.get("last_rowid", 0) or (revision, rowid) > passed
+    }
     save_state(state)
 
 
@@ -1183,10 +1328,143 @@ def _run_review_command(args: argparse.Namespace) -> int | None:
             limit=args.review_limit,
             offset=args.review_offset,
         )
-    if args.resolve_action:
+    if args.resolve_action is not None:
         # ``_validate_cli_args`` already required ``--resolution``.
         return _resolve_action_review(args.resolve_action, args.resolution)
     return None
+
+
+def _extract_and_deliver(
+    state: dict[str, Any],
+    messages: list[dict[str, Any]],
+    *,
+    dry_run: bool,
+    skip_advance: bool,
+    refreshed: bool,
+) -> tuple[bool, bool]:
+    """Extract and deliver from ``messages``; returns ``(settled, failed)``.
+
+    ``settled`` means every message's answer is frozen, so the watermark may
+    pass them. ``failed`` also covers a delivery that failed after that, which
+    a later run retries from the ledger.
+    """
+    try:
+        burst_list = _build_bursts_with_context(messages)
+    except (sqlite3.Error, RuntimeError, ValueError) as e:
+        print(
+            "Action context could not be read safely "
+            f"({_safe_extraction_error(e)}); watermarks not advanced.",
+            file=sys.stderr,
+        )
+        return False, True
+    outcome = ExtractionOutcome()
+    actions = extract_actions(burst_list, outcome=outcome)
+    extraction_failed = outcome.failed
+    if not skip_advance:
+        extraction_failed = _settle_unusable_triggers(
+            state,
+            messages,
+            outcome,
+            extraction_failed=extraction_failed,
+        )
+    if extraction_failed and not dry_run:
+        # Do not freeze a partial model response: failed chunks could otherwise
+        # be recorded as authoritative empty snapshots and skipped forever.
+        print(
+            "At least one extraction batch failed; no live actions were delivered.",
+            file=sys.stderr,
+        )
+        return False, True
+    rowids = [message["rowid"] for message in messages]
+    revisions = {message["rowid"]: _message_revision(message) for message in messages}
+    delivery_failed = _deliver_actions(
+        actions,
+        dry_run=dry_run,
+        trigger_rowids=rowids,
+        authoritative_refresh_rowids=rowids if refreshed else (),
+        trigger_revisions=revisions,
+    )
+    if dry_run:
+        return False, extraction_failed or delivery_failed
+    settled = _triggers_to_extract(messages, retire_stale=False) == []
+    return settled, delivery_failed or not settled
+
+
+def _run_scan(args: argparse.Namespace, *, dry_run: bool) -> int:
+    """Retry queued actions, then scan new and edited messages; returns the exit code."""
+    try:
+        state = load_state()
+    except RuntimeError as e:
+        print(f"Cannot scan safely: {e}", file=sys.stderr)
+        return 2
+    queue_failed = False if dry_run else _deliver_queued_actions()
+    window = _scan_window(state, args.lookback)
+    explicit_lookback = args.lookback is not None
+    seed_revision_cursor = not window.revision_initialized
+    print(f"Scanning messages ({window.description})...")
+
+    messages, scan_metadata = fetch_new_messages(
+        window.since_unix,
+        window.since_rowid,
+        window.effective_lookback,
+        since_revision_apple=window.since_revision_apple,
+        since_revision_rowid=window.since_revision_rowid,
+        scan_revisions=window.revision_initialized,
+        use_rowid_watermark=window.rowid_initialized,
+    )
+    revisions = scan_metadata.revisions
+    skip_advance = explicit_lookback or dry_run
+
+    if not _prepare_scan_revisions(revisions, dry_run=dry_run):
+        return 1
+
+    # The watermark passes a message once its answer is frozen, even if a
+    # delivery then fails: that is retried from the ledger, so one stuck item
+    # neither holds up later messages nor has this one sent again.
+    settled, scan_failed = True, False
+    if not messages:
+        if revisions:
+            print(f"Processed {len(revisions)} non-actionable message edit/retraction revision(s).")
+        else:
+            print("No new messages to scan.")
+    else:
+        print(f"Found {len(messages)} new incoming messages")
+        if args.verbose:
+            _print_message_preview(messages)
+        unread = _triggers_to_extract(messages, retire_stale=not dry_run)
+        if unread is None:
+            return 1
+        if unread:
+            print("Analyzing for actionable items...")
+            settled, scan_failed = _extract_and_deliver(
+                state,
+                unread,
+                dry_run=dry_run,
+                skip_advance=skip_advance,
+                refreshed=bool(revisions),
+            )
+        else:
+            print("All of them were analyzed by an earlier run.")
+
+    if settled and not skip_advance:
+        _advance_watermarks(
+            state,
+            since_rowid=window.since_rowid,
+            scan_metadata=scan_metadata,
+            max_message_rowid=max((m["rowid"] for m in messages), default=None),
+            seed_revision_cursor=seed_revision_cursor,
+        )
+    elif messages:
+        # A one-off ``--lookback`` leaves the watermarks alone so that the
+        # range it skipped stays scannable.
+        if dry_run:
+            reason = "dry-run preview"
+        elif explicit_lookback:
+            reason = "one-off --lookback scan"
+        else:
+            reason = "action extraction failed"
+        print(f"({reason}; watermarks not advanced so messages can be retried)", file=sys.stderr)
+    return 1 if queue_failed or scan_failed else 0
 
 
 def main() -> int:
@@ -1229,115 +1507,10 @@ def main() -> int:
             file=sys.stderr,
         )
 
-    if args.backfill:
+    if args.backfill is not None:
         return backfill_event(args.backfill, dry_run=dry_run)
 
-    try:
-        state = load_state()
-    except RuntimeError as e:
-        print(f"Cannot scan safely: {e}", file=sys.stderr)
-        return 2
-    window = _scan_window(state, args.lookback)
-    explicit_lookback = args.lookback is not None
-    seed_revision_cursor = not window.revision_initialized
-    print(f"Scanning messages ({window.description})...")
-
-    messages, scan_metadata = fetch_new_messages(
-        window.since_unix,
-        window.since_rowid,
-        window.effective_lookback,
-        since_revision_apple=window.since_revision_apple,
-        since_revision_rowid=window.since_revision_rowid,
-        scan_revisions=window.revision_initialized,
-        use_rowid_watermark=window.rowid_initialized,
-    )
-    revisions = scan_metadata.revisions
-    skip_advance = explicit_lookback or dry_run
-
-    if not _prepare_scan_revisions(revisions, dry_run=dry_run):
-        return 1
-
-    if not messages:
-        if revisions:
-            print(f"Processed {len(revisions)} non-actionable message edit/retraction revision(s).")
-        else:
-            print("No new messages to scan.")
-        if not skip_advance:
-            _advance_watermarks(
-                state,
-                since_rowid=window.since_rowid,
-                scan_metadata=scan_metadata,
-                max_message_rowid=None,
-                seed_revision_cursor=seed_revision_cursor,
-            )
-        return 0
-
-    print(f"Found {len(messages)} new incoming messages")
-    if args.verbose:
-        _print_message_preview(messages)
-
-    print("Analyzing for actionable items...")
-    try:
-        burst_list = _build_bursts_with_context(messages)
-    except (sqlite3.Error, RuntimeError, ValueError) as e:
-        print(
-            "Action context could not be read safely "
-            f"({_safe_extraction_error(e)}); watermarks not advanced.",
-            file=sys.stderr,
-        )
-        return 1
-    outcome = ExtractionOutcome()
-    actions = extract_actions(burst_list, outcome=outcome)
-    extraction_failed = outcome.failed
-    if not skip_advance:
-        extraction_failed = _settle_unusable_triggers(
-            state,
-            messages,
-            outcome,
-            extraction_failed=extraction_failed,
-        )
-    if extraction_failed and not dry_run:
-        # Do not freeze a partial model response: failed chunks could otherwise
-        # be recorded as authoritative empty snapshots and skipped forever.
-        print(
-            "At least one extraction batch failed; no live actions were delivered.",
-            file=sys.stderr,
-        )
-        action_failed = True
-    else:
-        action_failed = _deliver_actions(
-            actions,
-            dry_run=dry_run,
-            trigger_rowids=[message["rowid"] for message in messages],
-            authoritative_refresh_rowids=(
-                [message["rowid"] for message in messages] if revisions else ()
-            ),
-            trigger_revisions={
-                message["rowid"]: _message_revision(message) for message in messages
-            },
-        )
-
-    # Advance watermarks. When --lookback skipped a gap, leave them alone
-    # so the gap range is still scannable on a future non-lookback run. A
-    # failed extraction or write also keeps the window eligible for retry;
-    # completed writes are suppressed by action_log on the retry.
-    if not skip_advance and not extraction_failed and not action_failed:
-        _advance_watermarks(
-            state,
-            since_rowid=window.since_rowid,
-            scan_metadata=scan_metadata,
-            max_message_rowid=max(m["rowid"] for m in messages),
-            seed_revision_cursor=seed_revision_cursor,
-        )
-    else:
-        if dry_run:
-            reason = "dry-run preview"
-        elif explicit_lookback:
-            reason = "one-off --lookback scan"
-        else:
-            reason = "action extraction or delivery failed"
-        print(f"({reason}; watermarks not advanced so messages can be retried)", file=sys.stderr)
-    return 1 if extraction_failed or action_failed else 0
+    return _run_scan(args, dry_run=dry_run)
 
 
 def _entrypoint() -> int:

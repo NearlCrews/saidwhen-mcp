@@ -137,3 +137,14 @@ def test_real_table_is_merged_and_stays_readable(mirror, monkeypatch):
     # A process that opened the table before compaction can still read it.
     assert earlier_reader.count_rows() == _THRESHOLD
     assert len(earlier_reader.search([1.0, 0.0, 0.0, 1.0]).limit(3).to_list()) == 3
+
+
+def test_vector_schema_follows_the_configured_dimension(monkeypatch):
+    pytest.importorskip("pyarrow")
+    sizes = []
+    for dimension in (4, 8, 4):
+        monkeypatch.setattr(config, "VECTOR_DIM", dimension)
+        schema = sync._lance_schema(config.VECTOR_DIM)
+        sizes.append(schema.field("vector").type.list_size)
+
+    assert sizes == [4, 8, 4]

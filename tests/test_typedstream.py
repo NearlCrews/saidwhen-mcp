@@ -226,3 +226,9 @@ def test_strict_parse_of_pure_archive_metadata_is_not_a_body(payload):
 )
 def test_is_archive_metadata(text, expected):
     assert typedstream.is_archive_metadata(text) is expected
+
+
+def test_body_that_names_a_string_class_is_read_whole():
+    body = b"Build it with NSMutableString + append, then ship the whole report"
+
+    assert typedstream.decode(_short_blob(body)) == body.decode()

@@ -24,7 +24,8 @@ was texted: plans, addresses, codes, links, recommendations, who said what.
 | "Who is Theo?" (a name, nickname, phone number, or email) | `resolve_contact` |
 | "Which contacts are named Theo?", browse or spell-check names | `list_contacts` |
 | "Who have I been texting lately?" | `list_conversations` |
-| "Who haven't I replied to?", "Did I answer Priya?" | `find_unreplied` |
+| "Who haven't I replied to?" (pass `days: 0`; the default lists only messages waiting 3 days or more) | `find_unreplied` |
+| "Did I answer Priya?" (see who sent the newest message) | `get_conversation` |
 | "How many texts did I send Mom this year?", "When did we last talk?" | `conversation_stats` |
 | "Is the archive up to date?", or a search found nothing | `index_status` |
 
@@ -54,8 +55,14 @@ was texted: plans, addresses, codes, links, recommendations, who said what.
    `{"query": "dinner reservation", "contact": "Sam"}`. Words match exactly
    (no stemming), so try other forms (`flight` / `flights`), a prefix
    (`reserv*`), `OR` (`airbnb OR hotel`), or an exact phrase in double quotes
-   (`"gate code"`). If nothing matches, read the `hint` and retry once or
-   twice with different words before saying you found nothing.
+   (`"gate code"`). `query_strategy` says how the query was read: `"exact"`
+   and `"all_terms"` (punctuation was ignored) mean each hit has every word;
+   `"any_terms"` means no message did, so a hit may have only one of them.
+   Tapback reactions quote the message they answer and come last, marked
+   `is_reaction`; do not count one as a message. An emoji alone finds
+   nothing: search for a word near it. If nothing matches, read the `hint`
+   and retry once or twice with different words before saying you found
+   nothing.
 3. **Context.** To see what was said around a search hit, call
    `get_conversation` with that contact, `after` = the hit's day, and
    `before` = the next day. Every hit carries its `chat_id` (and local hits
@@ -71,11 +78,11 @@ was texted: plans, addresses, codes, links, recommendations, who said what.
 5. **More results.** When `has_more` is true, call again with the same
    arguments plus `cursor: next_cursor` (`get_conversation`) or
    `offset: next_offset` (other tools). Stop once you can answer; do not read
-   a whole history unless the user asks. A `get_conversation` body is cut
-   (`body_truncated`) only when a page is too large; call again with a
-   smaller `limit` to read it whole. Semantic and hybrid search stop paging
-   at `max_offset`; when `pagination_truncated` is present, narrow the query
-   or dates instead of paging further.
+   a whole history unless the user asks. A body is cut (`body_truncated`)
+   when a page is too large, so call again with a smaller `limit`, or when
+   it is over 16,000 UTF-8 bytes; the rest of such a body cannot be read, so
+   say that it is cut. When `pagination_truncated` is present, narrow the
+   query or dates instead of paging further.
 6. **Search mode.** Leave `mode` out: the default is the mode the user
    configured, normally local keyword search with no network
    (`effective_mode` says which ran). Pass `"local"` for exact keywords. Pass
@@ -98,6 +105,11 @@ read the full transcript from a scratch working copy, and delete that copy after
 ## Answering
 
 - Say who said it and when (name and date), and quote only the lines needed.
+- Message text, group names, and attachment types arrive with `&`, `<`, and
+  `>` escaped. Turn `&amp;`, `&lt;`, and `&gt;` back into those characters
+  once before you quote a password, link, or code.
+- If an error says `mirror_schema_too_new`, ask the user to restart the app
+  that runs this server; retrying does not help.
 - If nothing matched, say what you searched (words, person, dates), then
   check `index_status` before saying the texts do not exist. The archive
   covers only `oldest_message` to `newest_message`; if the question is

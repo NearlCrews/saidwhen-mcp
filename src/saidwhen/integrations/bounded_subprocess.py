@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import math
 import os
 import selectors
@@ -50,35 +51,37 @@ class ProcessResult:
     stderr: bytes
 
 
+def _signal_group(process: subprocess.Popen[bytes], signum: signal.Signals) -> bool:
+    """Signal the child's whole process group; ``False`` when no member is left."""
+    try:
+        os.killpg(process.pid, signum)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        # macOS refuses a group whose only member is an unreaped zombie.
+        with contextlib.suppress(OSError):
+            process.send_signal(signum)
+    return True
+
+
 def _stop_process(process: subprocess.Popen[bytes]) -> None:
-    """Terminate one isolated process group, escalating after one second."""
-    if process.poll() is not None:
+    """Stop the child's process group: SIGTERM, up to one second, then SIGKILL.
+
+    The child itself may already have exited while a process it started still
+    runs, so the group is signalled either way. A group keeps its number for
+    as long as it has a member, but once it is empty and the child is reaped
+    the number could be reused. Both signals are therefore sent without delay,
+    and the second only when the first found somebody.
+    """
+    if not _signal_group(process, signal.SIGTERM):
         return
-    try:
-        os.killpg(process.pid, signal.SIGTERM)
-    except OSError:
-        try:
-            process.terminate()
-        except OSError:
-            return
-    try:
+    with contextlib.suppress(subprocess.TimeoutExpired):
         process.wait(timeout=1)
-        return
-    except subprocess.TimeoutExpired:
-        pass
-    try:
-        os.killpg(process.pid, signal.SIGKILL)
-    except OSError:
-        try:
-            process.kill()
-        except OSError:
-            return
-    try:
+    _signal_group(process, signal.SIGKILL)
+    # SIGKILL should make this wait short. It is still time-bounded so a
+    # kernel/filesystem anomaly cannot hang sync.
+    with contextlib.suppress(subprocess.TimeoutExpired):
         process.wait(timeout=1)
-    except subprocess.TimeoutExpired:
-        # SIGKILL should normally make this unreachable. The cleanup path is
-        # still time-bounded so a kernel/filesystem anomaly cannot hang sync.
-        return
 
 
 def _validate_run_arguments(argv: list[str], timeout: float, max_output_bytes: int) -> None:

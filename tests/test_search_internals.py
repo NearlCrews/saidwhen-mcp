@@ -402,27 +402,44 @@ def test_lance_table_cache_is_discarded_when_health_generation_changes():
 # ---------------------------------------------------------------------------
 
 
-def test_retrieve_vector_without_embedding_requires_a_key(monkeypatch):
+@pytest.mark.parametrize("mode", ["semantic", "hybrid"])
+def test_retrieve_without_a_key_names_the_missing_key(monkeypatch, mode):
+    monkeypatch.setattr(search.openai_client, "get_openai_client", lambda: None)
+
+    with pytest.raises(search._SearchBackendError, match="requires OPENAI_API_KEY") as info:
+        search._retrieve_lance_results(object(), "q", mode, None, 10)
+
+    assert info.value.query_sent is False
+
+
+@pytest.mark.parametrize("mode", ["semantic", "hybrid"])
+def test_retrieve_with_a_failed_embedding_request_does_not_blame_the_key(monkeypatch, mode):
+    monkeypatch.setattr(search.openai_client, "get_openai_client", object)
     monkeypatch.setattr(search, "_get_query_embedding", lambda _q: None)
 
-    with pytest.raises(search._SearchBackendError, match="requires OPENAI_API_KEY"):
-        search._retrieve_lance_results(object(), "q", "semantic", None, 10)
+    with pytest.raises(search._SearchBackendError, match="embedding request failed") as info:
+        search._retrieve_lance_results(object(), "q", mode, None, 10)
+
+    assert "OPENAI_API_KEY" not in str(info.value)
+    assert info.value.query_sent is True
 
 
-def test_retrieve_vector_failure_hides_the_cause(monkeypatch, capsys):
+@pytest.mark.parametrize("failure", [OSError, TypeError, KeyError, ImportError, OverflowError])
+def test_retrieve_vector_failure_hides_the_cause(monkeypatch, capsys, failure):
     monkeypatch.setattr(search, "_get_query_embedding", lambda _q: [0.1])
     monkeypatch.setattr(
         search,
         "_search_vector",
-        lambda *_: (_ for _ in ()).throw(OSError("/Users/private/lancedb unreadable")),
+        lambda *_: (_ for _ in ()).throw(failure("/Users/private/lancedb unreadable")),
     )
 
     with pytest.raises(search._SearchBackendError, match="Vector search failed") as info:
         search._retrieve_lance_results(object(), "q", "vector", None, 10)
 
+    assert info.value.query_sent is True
     assert "/Users/private" not in str(info.value)
     err = capsys.readouterr().err
-    assert "vector search failed (OSError)" in err
+    assert f"vector search failed ({failure.__name__})" in err
     assert "/Users/private" not in err
 
 

@@ -17,6 +17,7 @@ import argparse
 import fcntl
 import functools
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -27,7 +28,7 @@ import sys
 import tempfile
 import time
 import warnings
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -413,7 +414,10 @@ def _extract_custom_reaction(text: object) -> str | None:
 
 
 def _render_reaction(msg: dict[str, Any], parent_by_guid: dict[str, dict[str, Any]]) -> str | None:
-    """If ``msg`` is a tapback, return a rendered text line; else None."""
+    """If ``msg`` is a tapback, return a rendered text line; else None.
+
+    The reaction quotes its parent only when ``parent_by_guid`` holds it.
+    """
     t = msg.get("associated_message_type")
     parent_guid = msg.get("associated_message_guid")
     if not parent_guid or not message_types.is_tapback_type(t):
@@ -430,11 +434,23 @@ def _render_reaction(msg: dict[str, Any], parent_by_guid: dict[str, dict[str, An
     snippet = (parent.get("text") or "").strip()
     if len(snippet) > _REACTION_PARENT_TEXT_CHARS:
         snippet = snippet[: _REACTION_PARENT_TEXT_CHARS - 3] + "..."
-    sender = msg.get("sender_handle") or ("Me" if msg.get("is_from_me") else "Someone")
+    # In a direct chat Messages stores the other person's handle on the
+    # owner's own rows too, so the direction decides first.
+    sender = "Me" if msg.get("is_from_me") else msg.get("sender_handle") or "Someone"
     action = "reacted" if t < 3000 else "removed reaction"
     return (
         f"{sender} {action} ({verb}) to: {snippet!r}" if snippet else f"{sender} {action} ({verb})"
     )
+
+
+def _without_reaction_quote(text: str) -> str:
+    """Return rendered reaction text as ``_render_reaction`` writes it with no parent.
+
+    Neither a handle nor a reaction name can hold the separator: Apple's own
+    description of a custom reaction ends its name at `` to ``.
+    """
+    head, separator, _quote = text.partition(") to: ")
+    return f"{head})" if separator else text
 
 
 # One bounded projection of ``message`` rows. ``{range_predicate}`` is always
@@ -447,7 +463,8 @@ _DIRECT_MESSAGE_SELECT_SQL = """
            typeof(m.guid) AS guid_storage_type,
            substr(CAST(m.guid AS BLOB),1,:metadata_limit) AS guid_blob,
            m.date AS date_apple,
-           m.is_from_me, substr(m.text,1,:text_limit) AS text,
+           m.is_from_me,
+           CAST(substr(m.text,1,:text_limit) AS BLOB) AS text_blob,
            CASE WHEN LENGTH(m.text)>:text_limit THEN 1 ELSE 0 END AS text_truncated,
            typeof(m.service) AS service_storage_type,
            substr(CAST(m.service AS BLOB),1,:metadata_limit) AS service_blob,
@@ -471,6 +488,7 @@ _DIRECT_MESSAGE_SELECT_SQL = """
              THEN substr(m.attributedBody,1,:body_limit)
              ELSE NULL
            END AS attributedBody,
+           COALESCE(LENGTH(m.attributedBody), 0) > 0 AS has_attributed_body,
            EXISTS (
                SELECT 1
                FROM message_attachment_join maj
@@ -483,6 +501,7 @@ _DIRECT_MESSAGE_SELECT_SQL = """
            OR m.attributedBody IS NOT NULL
            OR m.associated_message_guid IS NOT NULL
            OR COALESCE(m.date_retracted, 0) > 0
+           OR COALESCE(m.date_edited, 0) > 0
            OR EXISTS (SELECT 1 FROM message_attachment_join WHERE message_id = m.ROWID))
     ORDER BY m.ROWID
 """
@@ -513,12 +532,57 @@ def _direct_message_queries(
     return queries
 
 
+# Already-read rows named by ``_iter_unsettled_rowids``.
+_DIRECT_UNSETTLED_ROWS_PREDICATE = "m.ROWID IN (SELECT value FROM json_each(:unsettled_rowids))"
+
+
+def _iter_unsettled_rowids(
+    source_conn: sqlite3.Connection,
+    mirror: sqlite3.Connection,
+    *,
+    from_rowid: int,
+    through_rowid: int,
+    purge_cutoff: float,
+) -> Iterator[list[int]]:
+    """Yield batches of read source ROWIDs the mirror lacks or holds without a chat.
+
+    Messages can write a row before its body or its chat and fill them in
+    later without an edit stamp, so neither watermark brings it back. Rows
+    before the purge cutoff are missing on purpose. ``from_rowid`` keeps this
+    to recent rows: only ``--full`` may import old rows the mirror lacks,
+    because they can replace history that exists only in chunks.
+    """
+    cursor = source_conn.execute(
+        "SELECT ROWID,date FROM message WHERE ROWID BETWEEN ? AND ? ORDER BY ROWID",
+        (from_rowid, through_rowid),
+    )
+    while rows := cursor.fetchmany(_source_lookup_batch_size()):
+        rowids = [
+            int(row[0])
+            for row in rows
+            if (date_unix := _source_date_unix(row[1])) is not None
+            and not _is_purged(date_unix, purge_cutoff)
+        ]
+        settled = {
+            int(row[0])
+            for row in mirror.execute(
+                "SELECT rowid FROM messages WHERE chat_id IS NOT NULL "
+                f"AND rowid IN ({db._sql_placeholders(rowids)})",
+                rowids,
+            )
+        }
+        if unsettled := [rowid for rowid in rowids if rowid not in settled]:
+            yield unsettled
+
+
 def _iter_messages_direct(
     conn: sqlite3.Connection,
     since_rowid: int = 0,
     since_edited: int = 0,
     *,
     revision_scan_from_rowid: int = 0,
+    unsettled_rowids: Iterable[list[int]] = (),
+    purge_cutoff: float = 0.0,
     dropped: _DroppedSourceRows | None = None,
 ) -> Iterator[list[dict[str, Any]]]:
     """Yield decoded chat.db messages without materializing every body blob.
@@ -526,12 +590,15 @@ def _iter_messages_direct(
     The sync coordinator consumes these bounded batches directly.
     Parent bodies needed to render reactions are looked up per batch, so a
     reaction remains readable even when its parent predates the watermark.
+    A parent that was unsent or is dated before ``purge_cutoff`` is not quoted.
 
     Revised rows (ROWID in ``[revision_scan_from_rowid, since_rowid]`` with a
     newer edit/unsend stamp) are yielded before appended rows, so batches
     arrive in ascending ROWID order exactly as one combined query would
     produce them. Fetched rows that are not mirrored are reported to
-    ``dropped`` so the caller's watermark can pass them.
+    ``dropped`` so the caller's watermark can pass them. Any
+    ``unsettled_rowids`` are read before both; the watermark passed them long
+    ago, so nothing is reported for those that still render to nothing.
     """
     params = {
         "metadata_limit": _DIRECT_MESSAGE_METADATA_MAX_BYTES + 1,
@@ -541,19 +608,34 @@ def _iter_messages_direct(
         "since_edited": since_edited,
         "revision_scan_from_rowid": revision_scan_from_rowid,
     }
-    for query in _direct_message_queries(since_rowid, revision_scan_from_rowid):
-        cursor = conn.execute(query, params)
+    unsettled_query = _DIRECT_MESSAGE_SELECT_SQL.format(
+        range_predicate=_DIRECT_UNSETTLED_ROWS_PREDICATE
+    )
+    reads: Iterator[tuple[str, dict[str, Any], _DroppedSourceRows | None]] = itertools.chain(
+        (
+            (unsettled_query, params | {"unsettled_rowids": json.dumps(rowids)}, None)
+            for rowids in unsettled_rowids
+        ),
+        (
+            (query, params, dropped)
+            for query in _direct_message_queries(since_rowid, revision_scan_from_rowid)
+        ),
+    )
+    for query, query_params, query_dropped in reads:
+        cursor = conn.execute(query, query_params)
         for rows in _iter_bounded_direct_row_batches(cursor):
             attachment_rowids = {int(row["rowid"]) for row in rows if bool(row["has_attachments"])}
             attachments = _fetch_direct_attachment_metadata(conn, attachment_rowids)
-            decoded = _decode_direct_message_rows(rows, attachments, dropped=dropped)
+            decoded = _decode_direct_message_rows(rows, attachments, dropped=query_dropped)
             parent_guids = {
                 _reaction_parent_lookup_guid(message["associated_message_guid"])
                 for message in decoded
                 if message.get("associated_message_guid")
             }
             parents = _fetch_direct_parent_messages(conn, parent_guids)
-            yield _finalize_direct_message_batch(decoded, parents, dropped)
+            yield _finalize_direct_message_batch(
+                decoded, parents, query_dropped, purge_cutoff=purge_cutoff
+            )
 
 
 def _revision_scan_floor_rowid(
@@ -701,18 +783,16 @@ class _SourceProgress:
 class _DroppedSourceRows:
     """Constant-space record of fetched source rows the mirror does not store.
 
-    Dropped rows advance the ROWID watermark. The source query returned them
-    because they already carry everything Messages stores for them (a body,
-    an association, an unsend stamp, or attachment joins, all written with
-    the row); they render to nothing because that content is not message
-    text: a reserved-range reaction this version cannot verbalize, a body
-    that is only placeholders or archive metadata, or a date Python cannot
-    represent. Rows with no content signal at all are never fetched, so they
-    stay above the watermark until they gain one, and any later change to a
-    fetched row carries ``date_edited``/``date_retracted``, which the
-    revision path rereads regardless of the ROWID watermark. Rereading
-    dropped rows every run therefore cannot surface new text; it only
-    reparses the tail of the table after the last mirrored message.
+    Dropped rows advance the ROWID watermark, so the tail of the table after
+    the last mirrored message is not parsed again on every run. They render
+    to nothing because their content is not message text: a reserved-range
+    reaction this version cannot verbalize, a body that is only placeholders
+    or archive metadata, or a date Python cannot represent. Rows with no
+    content at all are never fetched, but the watermark passes them too as
+    soon as a later row is read. A row that gains its text afterwards comes
+    back through its ``date_edited``/``date_retracted`` stamp or, without
+    one and while it is recent, through the periodic sweep (see
+    :func:`_iter_unsettled_rowids`).
     """
 
     def __init__(self, progress: _SourceProgress) -> None:
@@ -727,6 +807,11 @@ class _DroppedSourceRows:
         # on such a row is equally suspect.
         self.invalid_date += 1
         self.progress.observe_rowid(rowid)
+
+
+def _is_purged(date_unix: float, purge_cutoff: float) -> bool:
+    """Return whether the retention policy removed this time; a cutoff of 0 is no policy."""
+    return bool(purge_cutoff) and date_unix < purge_cutoff
 
 
 def _source_date_unix(date_apple: object) -> float | None:
@@ -790,15 +875,24 @@ def _decode_direct_message_rows(
                 field=field,
                 max_bytes=_DIRECT_MESSAGE_METADATA_MAX_BYTES,
             )
+        text_blob = d.pop("text_blob")
+        d["text"] = _decode_source_body(text_blob, d.pop("attributedBody"))
         if d.pop("text_truncated", 0):
-            d["text"] = str(d.get("text") or "") + _SOURCE_TEXT_TRUNCATION_MARKER
-        if (not d.get("text") or not d["text"].strip()) and d.get("attributedBody"):
-            extracted = _decode_bounded_attributed_body(d["attributedBody"])
-            if extracted:
-                d["text"] = extracted
-        d.pop("attributedBody", None)
+            d["text"] += _SOURCE_TEXT_TRUNCATION_MARKER
 
         has_attachments = bool(d.pop("has_attachments", 0))
+        has_body = bool(d.pop("has_attributed_body")) or bool((text_blob or b"").strip())
+        if (
+            not d.get("date_retracted")
+            and int(d.get("date_edited") or 0) > 0
+            and not has_body
+            and not has_attachments
+            and not d["associated_message_guid"]
+        ):
+            # Messages can record an unsend as an edit that leaves no body. A
+            # body that is present but cannot be read is not that: the row
+            # renders to nothing and the mirror keeps the text it has.
+            d["date_retracted"] = d["date_edited"]
         attachment_metadata = attachments.get(int(d["rowid"]))
         if has_attachments and attachment_metadata is None:
             raise RuntimeError("source attachment metadata changed during the read")
@@ -809,7 +903,7 @@ def _decode_direct_message_rows(
             has_generic_attachment=has_generic_attachment,
         )
         if att_str:
-            d["text"] = f"{d.get('text', '') or ''} {att_str}".strip()
+            d["text"] = f"{d['text']} {att_str}".strip()
 
         if d.get("date_retracted"):
             # Unsent message — preserve the row so the UI can show "[unsent]"
@@ -819,6 +913,21 @@ def _decode_direct_message_rows(
         d["date_unix"] = date_unix
         decoded.append(d)
     return decoded
+
+
+def _decode_source_body(text_blob: bytes | None, attributed_body: bytes | None) -> str:
+    """Decode a message's text column or, when that is blank, its attributed body.
+
+    Other people write these bytes, so any that are not UTF-8 become
+    replacement characters: one malformed message must not stop every sync.
+    Identities and other metadata are still decoded strictly. The character
+    Messages stores in place of an attachment is trimmed from both ends, so a
+    body that is nothing else is blank.
+    """
+    text = (text_blob or b"").decode("utf-8", errors="replace")
+    if not text.strip() and attributed_body:
+        text = _decode_bounded_attributed_body(attributed_body)
+    return text.strip(typedstream.EDGE_FILLER) if "\ufffc" in text else text
 
 
 def _decode_bounded_attributed_body(
@@ -835,6 +944,8 @@ def _fetch_direct_parent_messages(
     guids: set[str],
 ) -> dict[str, dict[str, Any]]:
     """Fetch only the bounded parent snippets needed by one reaction batch."""
+    # Trimmed placeholders must not make a cut snippet look complete.
+    text_limit = 2 * _REACTION_PARENT_TEXT_CHARS
     parents: dict[str, dict[str, Any]] = {}
     ordered_guids = sorted(guids)
     parent_batch_size = _source_lookup_batch_size()
@@ -843,33 +954,33 @@ def _fetch_direct_parent_messages(
         cursor = conn.execute(
             "SELECT typeof(guid) AS guid_storage_type,"
             "substr(CAST(guid AS BLOB),1,?) AS guid_blob,"
-            "substr(text,1,?) AS text,"
+            "CAST(substr(text,1,?) AS BLOB) AS text_blob,"
             "CASE WHEN text IS NULL OR TRIM(text)='' "
-            "THEN substr(attributedBody,1,?) ELSE NULL END AS attributedBody "
+            "THEN substr(attributedBody,1,?) ELSE NULL END AS attributedBody,"
+            "date AS date_apple,date_retracted "
             f"FROM message WHERE guid IN ({placeholders})",
             [
                 _DIRECT_MESSAGE_METADATA_MAX_BYTES + 1,
-                _REACTION_PARENT_TEXT_CHARS + 1,
+                text_limit,
                 config.CHAT_DB_MAX_ATTRIBUTED_BODY_BYTES + 1,
                 *batch,
             ],
         )
         for rows in _iter_bounded_direct_row_batches(cursor):
             for row in rows:
-                parent = dict(row)
-                body = parent.pop("attributedBody", None)
-                if (not parent.get("text") or not parent["text"].strip()) and body:
-                    parent["text"] = _decode_bounded_attributed_body(body)[
-                        : _REACTION_PARENT_TEXT_CHARS + 1
-                    ]
                 guid = _decode_required_source_text(
-                    parent.pop("guid_blob"),
-                    storage_type=parent.pop("guid_storage_type"),
+                    row["guid_blob"],
+                    storage_type=row["guid_storage_type"],
                     field="parent message guid",
                     max_bytes=_DIRECT_MESSAGE_METADATA_MAX_BYTES,
                 )
-                parent["guid"] = guid
-                parents[guid] = parent
+                parents[guid] = {
+                    "text": _decode_source_body(row["text_blob"], row["attributedBody"])[
+                        :text_limit
+                    ],
+                    "date_unix": _source_date_unix(row["date_apple"]) or 0.0,
+                    "date_retracted": row["date_retracted"],
+                }
     return parents
 
 
@@ -877,6 +988,8 @@ def _finalize_direct_message_batch(
     decoded: list[dict[str, Any]],
     fetched_parents: dict[str, dict[str, Any]],
     dropped: _DroppedSourceRows | None = None,
+    *,
+    purge_cutoff: float = 0.0,
 ) -> list[dict[str, Any]]:
     """Render reactions and remove source rows with no searchable content.
 
@@ -886,6 +999,12 @@ def _finalize_direct_message_batch(
     # Prefer the selected row over the parent lookup when both are present.
     parent_by_guid = dict(fetched_parents)
     parent_by_guid.update({d["guid"]: d for d in decoded if d.get("guid")})
+    # A quote would bring back text that was unsent or purged.
+    parent_by_guid = {
+        guid: parent
+        for guid, parent in parent_by_guid.items()
+        if not parent["date_retracted"] and not _is_purged(parent["date_unix"], purge_cutoff)
+    }
     result: list[dict[str, Any]] = []
     for d in decoded:
         rendered = _render_reaction(d, parent_by_guid)
@@ -1147,7 +1266,7 @@ def _resolve_sender(msg: dict[str, Any], contacts: dict[str, str]) -> str:
 
 
 @functools.cache
-def _lance_schema() -> pa.Schema:
+def _lance_schema(vector_dim: int) -> pa.Schema:
     """Arrow schema of the semantic table; pyarrow loads only with LanceDB."""
     import pyarrow as pa
 
@@ -1162,7 +1281,7 @@ def _lance_schema() -> pa.Schema:
             pa.field("end_date_iso", pa.string()),
             pa.field("participants", pa.string()),
             pa.field("text", pa.string()),
-            pa.field("vector", pa.list_(pa.float32(), config.VECTOR_DIM)),
+            pa.field("vector", pa.list_(pa.float32(), vector_dim)),
         ]
     )
 
@@ -1215,7 +1334,7 @@ def get_lance_table(lance_db: DBConnection | None = None) -> Table:
     try:
         table = lance_db.open_table("messages")
     except (FileNotFoundError, ValueError):
-        table = lance_db.create_table("messages", schema=_lance_schema())
+        table = lance_db.create_table("messages", schema=_lance_schema(config.VECTOR_DIM))
     if cache_result:
         _lance_table_cache = table
     return table
@@ -1287,7 +1406,7 @@ def _reset_semantic_index(
     try:
         lance_db = get_lance_db()
         lance_db.drop_table("messages", ignore_missing=True)
-        table = lance_db.create_table("messages", schema=_lance_schema())
+        table = lance_db.create_table("messages", schema=_lance_schema(config.VECTOR_DIM))
         if table.count_rows() != 0:
             raise RuntimeError("new semantic table was not empty")
         _mark_semantic_index_empty(conn, operation)
@@ -1342,8 +1461,8 @@ def _drain_pending_vector_deletions(
     conn: sqlite3.Connection,
     *,
     maintenance: bool = False,
-) -> None:
-    """Delete the queued vectors of removed chunks from LanceDB.
+) -> int:
+    """Delete the queued vectors of removed chunks from LanceDB; return how many.
 
     Queued rows alone keep semantic reads blocked, so no health state is
     written. Routine runs load LanceDB only with semantic indexing enabled;
@@ -1354,11 +1473,11 @@ def _drain_pending_vector_deletions(
     nor the store's ID set is ever held in memory as a whole.
     """
     if not (config.ENABLE_SEMANTIC_INDEX or maintenance):
-        return
+        return 0
     if not db.has_pending_vector_deletions(conn):
-        return
+        return 0
+    targeted = 0
     if not _semantic_store_absent():
-        targeted = 0
         try:
             table = get_lance_table()
             for stored_ids in _iter_lance_chunk_ids(table):
@@ -1381,6 +1500,7 @@ def _drain_pending_vector_deletions(
     # queued was either deleted above, re-created, or already absent.
     db.clear_all_vector_deletions(conn)
     conn.commit()
+    return targeted
 
 
 # Chunk IDs are generated as ``{chat_id}_{index}_{digest}``. Keep corrupted
@@ -2019,27 +2139,29 @@ def reconcile_source_rows(
                 )
 
             affected_cursor = mirror.execute(
-                f"""
-                SELECT m.chat_id, MIN(m.date_unix) AS deleted_from_unix
-                {missing_rows} AND m.chat_id IS NOT NULL
-                GROUP BY m.chat_id
-                ORDER BY m.chat_id
-                """
+                f"SELECT DISTINCT m.chat_id {missing_rows} AND m.chat_id IS NOT NULL "
+                "ORDER BY m.chat_id"
             )
             while affected_rows := affected_cursor.fetchmany(config.DELETE_BATCH_SIZE):
-                # The floor keeps a deleted earliest message's chunk from
-                # looking like unregenerable history once the row is gone.
-                floors = {
-                    int(row["chat_id"]): float(row["deleted_from_unix"])
-                    for row in affected_rows
-                    if row["deleted_from_unix"] is not None
-                }
                 db.queue_chunk_rebuilds(
                     mirror,
                     [int(row["chat_id"]) for row in affected_rows],
                     reason="source_deletion",
-                    deleted_from=floors,
                 )
+            # Read per chunk, not per missing row, so a large deletion costs
+            # one pass over the messages; see ``_remove_chunks_holding``.
+            _remove_chunks(
+                mirror,
+                [
+                    str(row[0])
+                    for row in mirror.execute(
+                        f"SELECT c.chunk_id FROM chunks c WHERE EXISTS (SELECT 1 {missing_rows} "
+                        "AND m.chat_id=c.chat_id AND m.date_unix "
+                        "BETWEEN c.start_date_unix - ? AND c.end_date_unix + ?)",
+                        db.CHUNK_SPAN_PARAMS,
+                    )
+                ],
+            )
 
             deleted = 0
             while True:
@@ -2056,9 +2178,9 @@ def reconcile_source_rows(
                 if batch_deleted != len(missing_batch):
                     raise RuntimeError("source reconciliation deletion was incomplete")
                 deleted += batch_deleted
-            # The rebuild queue entries committed with these deletions keep
-            # semantic reads blocked until the affected chunks, and then their
-            # vectors, are replaced.
+            # The queue entries committed with these deletions keep semantic
+            # reads blocked until the affected chats are rebuilt and the
+            # removed chunks' vectors are gone.
             reconciliation["deleted"] = deleted
         db.put_integration_state(mirror, "source_reconciliation", reconciliation)
         mirror.execute(f"DROP TABLE temp.{temp_table}")
@@ -2142,15 +2264,17 @@ def _contact_refresh_ages(mirror: sqlite3.Connection) -> tuple[float | None, flo
     """Return seconds since the last refresh attempt and since names were last stored.
 
     Either is None when it never happened. A refresh that stored names is
-    also the attempt of that moment.
+    also the attempt of that moment. A time in the future was recorded while
+    the clock was wrong; it says nothing about when the refresh ran, so it
+    counts as never.
     """
+    now = time.time()
     # An aggregate without GROUP BY always returns one row.
     attempted, stored = mirror.execute(
         "SELECT MAX(updated_unix),MAX(CASE WHEN key=? THEN updated_unix END) "
-        "FROM integration_state WHERE key IN (?,?)",
-        (db.CONTACT_REFRESH_KEY, db.CONTACT_REFRESH_KEY, db.CONTACT_REFRESH_ATTEMPT_KEY),
+        "FROM integration_state WHERE key IN (?,?) AND updated_unix<=?",
+        (db.CONTACT_REFRESH_KEY, db.CONTACT_REFRESH_KEY, db.CONTACT_REFRESH_ATTEMPT_KEY, now),
     ).fetchone()
-    now = time.time()
     return (
         None if attempted is None else now - attempted,
         None if stored is None else now - stored,
@@ -2209,7 +2333,7 @@ def _contact_refresh_due(
     # every day would keep the timer's refresh from ever running. Counting
     # from the last stored names here bounds how long the mirror can go
     # without a refresh that stores its result.
-    if stored_age is None or not 0 <= stored_age < interval:
+    if stored_age is None or stored_age >= interval:
         reason = "timer"
     return _ContactRefresh(reason, fingerprint)
 
@@ -2334,7 +2458,7 @@ def _refresh_contact_names_with_affected_chats(
     # that was rolled back, must not start another refresh on every run.
     db.put_integration_state(mirror, _CONTACT_REFRESH_TRIGGER_KEY, trigger_state)
     mirror.commit()
-    return updated, db.chats_with_handles(mirror, sorted(changed_addresses))
+    return updated, db.chats_showing_handles(mirror, changed_addresses)
 
 
 # Every sync that embeds adds a small fragment to the vector table, and each
@@ -2423,6 +2547,61 @@ def _sync_chat_phase(
     return chats
 
 
+# Newest already-read source rows whose identity is checked before each sync.
+_SOURCE_IDENTITY_SAMPLE_ROWS = 200
+_SOURCE_IDENTITY_CONFLICT_MESSAGE = (
+    "source message GUID changed for an existing ROWID; "
+    "no changes were written—review the source identity conflict "
+    "recovery guidance in README.md"
+)
+
+
+def _reject_replaced_source(
+    mirror: sqlite3.Connection,
+    source_conn: sqlite3.Connection,
+    *,
+    purge_cutoff: float,
+) -> None:
+    """Stop before any write when chat.db is not the database the archive mirrors.
+
+    A routine run reads only rows after the watermark, so a replacement with
+    lower ROWIDs would look like a source with no news while its chats
+    relabeled the archived ones. Only message GUIDs are compared: Messages
+    can rewrite a chat's GUID in place.
+    """
+    newest_rowid = mirror.execute("SELECT MAX(rowid) FROM messages").fetchone()[0]
+    if newest_rowid is None:
+        return
+    source_guids = {
+        int(row["rowid"]): bytes(row["guid_blob"])
+        for row in source_conn.execute(
+            "SELECT ROWID AS rowid,date AS date_apple,typeof(guid) AS guid_storage_type,"
+            "substr(CAST(guid AS BLOB),1,?) AS guid_blob "
+            "FROM message WHERE ROWID<=? ORDER BY ROWID DESC LIMIT ?",
+            (_DIRECT_MESSAGE_METADATA_MAX_BYTES + 1, newest_rowid, _SOURCE_IDENTITY_SAMPLE_ROWS),
+        )
+        if row["guid_storage_type"] == "text"
+        and not _is_purged(_source_date_unix(row["date_apple"]) or 0.0, purge_cutoff)
+    }
+    compared = False
+    for rowids in db.batched(list(source_guids)):
+        for row in mirror.execute(
+            f"SELECT rowid,guid FROM messages WHERE rowid IN ({db._sql_placeholders(rowids)})",
+            rowids,
+        ):
+            if not row["guid"]:
+                continue
+            compared = True
+            if str(row["guid"]).encode() != source_guids[int(row["rowid"])]:
+                raise SourceIdentityConflictError(_SOURCE_IDENTITY_CONFLICT_MESSAGE)
+    if source_guids and not compared:
+        print(
+            "Warning: could not confirm that chat.db is the database this archive mirrors: "
+            "the archive holds none of its latest messages",
+            file=sys.stderr,
+        )
+
+
 def _validate_direct_message_identities(
     mirror: sqlite3.Connection,
     messages: list[dict[str, Any]],
@@ -2444,11 +2623,7 @@ def _validate_direct_message_identities(
         old_guid = prior_guids.get(int(message["rowid"]))
         incoming_guid = str(message.get("guid") or "")
         if old_guid and incoming_guid and old_guid != incoming_guid:
-            raise SourceIdentityConflictError(
-                "source message GUID changed for an existing ROWID; "
-                "no changes were written—review the source identity conflict "
-                "recovery guidance in README.md"
-            )
+            raise SourceIdentityConflictError(_SOURCE_IDENTITY_CONFLICT_MESSAGE)
     _reject_relocated_guids(mirror, messages)
 
 
@@ -2518,18 +2693,23 @@ def _message_chat_ids(messages: list[dict[str, Any]]) -> set[int]:
 def _queue_message_chunk_rebuilds(
     mirror: sqlite3.Connection,
     messages: list[dict[str, Any]],
-) -> None:
-    """Queue current and prior chats before committing message mutations."""
+) -> int:
+    """Queue current and prior chats before committing message mutations.
+
+    A chunk that holds a message at a chat or time it is about to leave is
+    removed here, in the transaction that moves the message. Returns the
+    number of chunks removed.
+    """
+    removed = 0
     for batch in db.batched(messages):
         _attach_prior_message_locations(mirror, batch)
         db.queue_chunk_rebuilds(
             mirror,
             _message_chat_ids(batch),
             reason="message_mutation",
-            # A moved message must still be removed from its old chat's
-            # chunks even if that chat has no other mirrored message.
-            deleted_from=_removal_floors(batch, {}),
         )
+        removed += _remove_chunks_holding(mirror, _vacated_locations(batch))
+    return removed
 
 
 _DIRECT_SYNC_DESCRIPTOR_FIELDS = (
@@ -2582,15 +2762,19 @@ def _select_direct_message_updates(
 
 
 def _apple_revision_overlap_cutoff(watermark: int) -> int:
-    """Subtract the configured wall-time overlap in Apple's observed units."""
+    """Subtract the configured wall-time overlap in Apple's observed units.
+
+    An edit stamped in the future counts as made now: otherwise every real
+    edit would stay below the watermark until that time had passed.
+    """
     if watermark <= 0:
         return 0
-    seconds = config.IMSG_REVISION_OVERLAP_HOURS * 3600
     # Modern Messages stores nanoseconds since 2001; older schemas used
     # seconds. Preserve the source's apparent unit without converting epochs,
     # deciding the unit exactly as ``config.apple_to_unix`` does.
-    delta = seconds * 1_000_000_000 if watermark > config.APPLE_NS_THRESHOLD else seconds
-    return max(0, int(watermark) - delta)
+    unit = 1_000_000_000 if watermark > config.APPLE_NS_THRESHOLD else 1
+    now = int((time.time() - config.APPLE_EPOCH_OFFSET) * unit)
+    return max(0, min(int(watermark), now) - config.IMSG_REVISION_OVERLAP_HOURS * 3600 * unit)
 
 
 def _report_reconciliation(reconciliation: dict[str, Any], *, apply_source_deletions: bool) -> None:
@@ -2612,12 +2796,48 @@ def _split_purged_messages(
     retained_batch = []
     filtered_count = 0
     for message in batch:
-        if float(message["date_unix"]) < purge_cutoff:
+        if _is_purged(float(message["date_unix"]), purge_cutoff):
             filtered_progress.observe(message)
             filtered_count += 1
         else:
             retained_batch.append(message)
     return retained_batch, filtered_count
+
+
+def _reactions_quoting_unsent(
+    mirror: sqlite3.Connection,
+    batch: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Return mirrored reactions to messages this batch unsends, without their quote.
+
+    A reaction's text quotes its parent, and the reaction itself does not
+    change when the parent is unsent. Call it before the batch is written.
+    """
+    incoming = {int(message["rowid"]) for message in batch}
+    retracted = {
+        int(message["rowid"]): message["guid"] for message in batch if message.get("date_retracted")
+    }
+    unsent_guids: set[str] = set()
+    for rowids in db.batched(list(retracted)):
+        unsent_guids.update(
+            retracted[int(row[0])]
+            for row in mirror.execute(
+                "SELECT rowid FROM messages WHERE COALESCE(date_retracted,0)=0 "
+                f"AND rowid IN ({db._sql_placeholders(rowids)})",
+                rowids,
+            )
+        )
+    if not unsent_guids:
+        return []
+    return [
+        dict(row) | {"text": _without_reaction_quote(row["text"] or "")}
+        for row in mirror.execute(
+            f"SELECT {','.join(db.MESSAGE_COLUMNS)} FROM messages "
+            f"WHERE {message_types.tapback_sql()}"
+        )
+        if int(row["rowid"]) not in incoming
+        and _reaction_parent_lookup_guid(row["associated_message_guid"]) in unsent_guids
+    ]
 
 
 def _sync_message_phase(
@@ -2631,22 +2851,35 @@ def _sync_message_phase(
     apply_source_deletions: bool,
     allow_mass_delete: bool,
     revision_scan_from_rowid: int = 0,
+    unsettled_from_rowid: int | None = None,
 ) -> list[dict[str, Any]]:
     messages: list[dict[str, Any]] = []
     fetched_count = 0
     filtered_count = 0
+    vacated_chunks = 0
     full_progress = _SourceProgress()
     # Rows read but not mirrored (purged, content-less, or undatable) still
     # move the watermarks through one body-free descriptor; a full sync folds
     # them into its single aggregate instead.
     skipped_progress = full_progress if full else _SourceProgress()
     dropped = _DroppedSourceRows(skipped_progress)
+    unsettled_rowids: Iterable[list[int]] = ()
+    if unsettled_from_rowid is not None:
+        unsettled_rowids = _iter_unsettled_rowids(
+            source_conn,
+            mirror,
+            from_rowid=unsettled_from_rowid,
+            through_rowid=since_rowid,
+            purge_cutoff=purge_cutoff,
+        )
     try:
         for source_batch in _iter_messages_direct(
             source_conn,
             since_rowid,
             since_edited,
             revision_scan_from_rowid=revision_scan_from_rowid,
+            unsettled_rowids=unsettled_rowids,
+            purge_cutoff=purge_cutoff,
             dropped=dropped,
         ):
             _validate_direct_message_identities(mirror, source_batch)
@@ -2664,7 +2897,8 @@ def _sync_message_phase(
             filtered_count += batch_filtered
             if not batch:
                 continue
-            _queue_message_chunk_rebuilds(mirror, batch)
+            batch = [*batch, *_reactions_quoting_unsent(mirror, batch)]
+            vacated_chunks += _queue_message_chunk_rebuilds(mirror, batch)
             db.upsert_messages(mirror, batch)
             fetched_count += len(batch)
             if not full:
@@ -2681,6 +2915,8 @@ def _sync_message_phase(
         mirror.rollback()
         raise
     print(f"  Fetched {fetched_count} messages (since rowid={since_rowid}, edited>{since_edited})")
+    if vacated_chunks:
+        print(f"  Removed {vacated_chunks} chunks that held moved or redated messages")
     if filtered_count:
         print(f"  Skipped {filtered_count} source messages before the purge cutoff")
     if dropped.invalid_date:
@@ -2749,26 +2985,65 @@ def _affected_chat_ids(
     return sorted(_message_chat_ids(messages) | set(additional_chat_ids or []))
 
 
-# Kept history: no mirrored message lies inside the chunk's span, and it ends
-# before the chat's removal floor (a chunk that held a deleted or moved-out
-# message is replaced regardless). Chunk alias ``c``; parameters: removal
-# floor, then ``db.CHUNK_SPAN_PARAMS``.
-_KEPT_HISTORY_CHUNK_SQL = f"(c.end_date_unix < ? AND NOT {db.CHUNK_HAS_MIRRORED_MESSAGE_SQL})"
+# Kept history: no mirrored message lies inside the chunk's span. Chunk alias
+# ``c``; parameters: ``db.CHUNK_SPAN_PARAMS``.
+_KEPT_HISTORY_CHUNK_SQL = f"NOT {db.CHUNK_HAS_MIRRORED_MESSAGE_SQL}"
 
 
-def _removal_floors(
-    messages: list[dict[str, Any]],
-    queued_floors: Mapping[int, float],
-) -> dict[int, float]:
-    """Merge queued deletion floors with messages that left their prior chat."""
-    floors = dict(queued_floors)
-    for message in messages:
-        prior_chat_id = message.get("_prior_chat_id")
-        prior_date = message.get("_prior_date_unix")
-        if prior_chat_id is None or prior_date is None or prior_chat_id == message.get("chat_id"):
-            continue
-        floors[prior_chat_id] = min(floors.get(prior_chat_id, math.inf), float(prior_date))
-    return floors
+def _vacated_locations(messages: list[dict[str, Any]]) -> set[tuple[int, float]]:
+    """Return the prior ``(chat, time)`` of every message that changed either."""
+    return {
+        (prior_chat_id, float(prior_date))
+        for message in messages
+        if (prior_chat_id := message.get("_prior_chat_id")) is not None
+        and (prior_date := message.get("_prior_date_unix")) is not None
+        and (prior_chat_id, prior_date) != (message.get("chat_id"), message["date_unix"])
+    }
+
+
+def _remove_chunks(mirror: sqlite3.Connection, chunk_ids: Collection[str]) -> int:
+    """Delete chunks in the caller's transaction and queue their vectors.
+
+    The vector queue is written only when a LanceDB store may hold them; it
+    keeps semantic reads blocked until :func:`_drain_pending_vector_deletions`
+    removes them.
+    """
+    removed = sorted(set(chunk_ids))
+    if not removed:
+        return 0
+    for batch in db.batched(removed):
+        mirror.execute(
+            f"DELETE FROM chunks WHERE chunk_id IN ({db._sql_placeholders(batch)})",
+            batch,
+        )
+    if not _semantic_store_absent():
+        db.queue_vector_deletions(mirror, removed)
+    return len(removed)
+
+
+def _remove_chunks_holding(
+    mirror: sqlite3.Connection,
+    locations: Iterable[tuple[int, float]],
+) -> int:
+    """Remove every chunk whose span contains one of these ``(chat, time)`` pairs.
+
+    Call it in the transaction that takes a message away from that place:
+    once the message is gone, a chunk it had to itself has no mirrored
+    message in its span and cannot be told from kept history.
+    """
+    tolerance = db.CHUNK_TIME_TOLERANCE_SECONDS
+    return _remove_chunks(
+        mirror,
+        [
+            str(row[0])
+            for chat_id, date_unix in locations
+            for row in mirror.execute(
+                "SELECT chunk_id FROM chunks "
+                "WHERE chat_id=? AND start_date_unix <= ? AND end_date_unix >= ?",
+                (chat_id, date_unix + tolerance, date_unix - tolerance),
+            )
+        ],
+    )
 
 
 def _earliest_changes(messages: list[dict[str, Any]]) -> dict[int, float]:
@@ -2790,7 +3065,6 @@ def _plan_chat_rebuild(
     chat_id: int,
     *,
     changed_at: float | None,
-    removal_floor: float = math.inf,
 ) -> tuple[float | None, int, set[str]]:
     """Plan one chat's rebuild; return ``(since, start_index, replaced_ids)``.
 
@@ -2802,7 +3076,6 @@ def _plan_chat_rebuild(
     always follow it. Nothing is deleted here, so the caller can keep chunks
     that regenerate identically.
     """
-    kept_params = (removal_floor, *db.CHUNK_SPAN_PARAMS)
     since: float | None = None
     start_index = 0
     whole_chat = changed_at is None
@@ -2848,12 +3121,15 @@ def _plan_chat_rebuild(
                 if previous is None:
                     break
                 since, start_index = previous["start_date_unix"], previous["chunk_index"]
-        # Only kept history at or after the restart point would be overwritten.
+        # A partial rebuild replaces every chunk from ``start_index`` on with
+        # messages from ``since`` on. That must not overwrite kept history,
+        # nor a chunk of older messages that an earlier rebuild numbered
+        # after such history.
         whole_chat = (
             mirror.execute(
                 f"SELECT 1 FROM chunks c WHERE c.chat_id=? AND c.chunk_index>=? "
-                f"AND {_KEPT_HISTORY_CHUNK_SQL} LIMIT 1",
-                (chat_id, start_index, *kept_params),
+                f"AND (c.start_date_unix < ? OR {_KEPT_HISTORY_CHUNK_SQL}) LIMIT 1",
+                (chat_id, start_index, since, *db.CHUNK_SPAN_PARAMS),
             ).fetchone()
             is not None
         )
@@ -2863,12 +3139,12 @@ def _plan_chat_rebuild(
         last_kept = mirror.execute(
             f"SELECT MAX(c.chunk_index) FROM chunks c "
             f"WHERE c.chat_id=? AND {_KEPT_HISTORY_CHUNK_SQL}",
-            (chat_id, *kept_params),
+            (chat_id, *db.CHUNK_SPAN_PARAMS),
         ).fetchone()[0]
         since = None
         start_index = 0 if last_kept is None else int(last_kept) + 1
         predicate = f"c.chat_id=? AND NOT {_KEPT_HISTORY_CHUNK_SQL}"
-        params: tuple[object, ...] = (chat_id, *kept_params)
+        params: tuple[object, ...] = (chat_id, *db.CHUNK_SPAN_PARAMS)
     else:
         predicate = "c.chat_id=? AND c.chunk_index>=?"
         params = (chat_id, start_index)
@@ -2898,10 +3174,8 @@ def _rebuild_synced_chunks(
 
     Content-addressed chunks that regenerate identically are left untouched
     (IDs, rows, and embedded flags), so an append rewrites only its tail.
-    Removed IDs are queued for semantic-vector deletion whenever a LanceDB
-    store may hold them; the queue itself keeps semantic reads blocked until
-    :func:`_drain_pending_vector_deletions` removes them.
     """
+    _remove_chunks_holding(mirror, db.chunk_rebuild_deletion_floors(mirror).items())
     metadata_changed = sorted(set(metadata_changed_chat_ids or []))
     affected_chats = _affected_chat_ids(
         mirror,
@@ -2909,17 +3183,17 @@ def _rebuild_synced_chunks(
         full=full,
         additional_chat_ids=metadata_changed,
     )
-    whole_chats = frozenset(affected_chats if full else metadata_changed)
+    # A chunk removed with a moved message may also have held older messages,
+    # from before the point where a partial rebuild would restart.
+    vacated_chats = {chat_id for chat_id, _ in _vacated_locations(messages)}
+    whole_chats = frozenset(affected_chats if full else vacated_chats.union(metadata_changed))
     changed = _earliest_changes(messages)
-    floors = _removal_floors(messages, db.chunk_rebuild_deletion_floors(mirror))
-    queue_vectors = not _semantic_store_absent()
     written = removed = 0
     for chat_id in affected_chats:
         since, start_index, replaced = _plan_chat_rebuild(
             mirror,
             chat_id,
             changed_at=None if chat_id in whole_chats else changed.get(chat_id, 0.0),
-            removal_floor=floors.get(chat_id, math.inf),
         )
         produced: set[str] = set()
         written += _upsert_chunk_stream(
@@ -2933,15 +3207,7 @@ def _rebuild_synced_chunks(
             ),
             produced,
         )
-        stale_ids = sorted(replaced - produced)
-        for batch in db.batched(stale_ids):
-            mirror.execute(
-                f"DELETE FROM chunks WHERE chunk_id IN ({db._sql_placeholders(batch)})",
-                batch,
-            )
-        if stale_ids and queue_vectors:
-            db.queue_vector_deletions(mirror, stale_ids)
-        removed += len(stale_ids)
+        removed += _remove_chunks(mirror, replaced - produced)
     return ChunkRebuild(written, removed)
 
 
@@ -2989,23 +3255,23 @@ def sync(
         _repair_fts_if_stale(mirror)
     address_book = _load_sync_address_book(mirror)
     source_conn = _open_message_source()
-    revision_sweep_due = (
-        full
-        or time.time() - float(state.get("last_revision_sweep_unix", 0.0))
-        >= config.IMSG_REVISION_SWEEP_HOURS * 3600
+    sweep_age = time.time() - float(state.get("last_revision_sweep_unix", 0.0))
+    # A sweep stamped in the future was recorded while the clock was wrong.
+    revision_sweep_due = full or not 0 <= sweep_age < config.IMSG_REVISION_SWEEP_HOURS * 3600
+    recent_from_rowid = _revision_scan_floor_rowid(
+        mirror,
+        since_rowid=since_rowid,
+        since_message_unix=since_message_unix,
     )
     revision_scan_from_rowid = 0
     if revision_sweep_due:
         since_edited = 0
     else:
         since_edited = _apple_revision_overlap_cutoff(since_edited)
-        revision_scan_from_rowid = _revision_scan_floor_rowid(
-            mirror,
-            since_rowid=since_rowid,
-            since_message_unix=since_message_unix,
-        )
+        revision_scan_from_rowid = recent_from_rowid
 
     try:
+        _reject_replaced_source(mirror, source_conn, purge_cutoff=purge_cutoff)
         chats = _sync_chat_phase(mirror, source_conn)
         messages = _sync_message_phase(
             mirror,
@@ -3017,6 +3283,7 @@ def sync(
             apply_source_deletions=apply_source_deletions,
             allow_mass_delete=allow_mass_delete,
             revision_scan_from_rowid=revision_scan_from_rowid,
+            unsettled_from_rowid=recent_from_rowid if revision_sweep_due and not full else None,
         )
         if revision_sweep_due:
             state["last_revision_sweep_unix"] = time.time()
@@ -3070,6 +3337,11 @@ def sync(
         _checkpoint_after_large_sync(mirror, _synced_message_count(messages))
         print("Sync complete.")
         _record_sync_success(mirror, full=full, source_conn=source_conn)
+    except BaseException:
+        # The error handler records its status on this same connection; its
+        # commit must not publish half a phase.
+        mirror.rollback()
+        raise
     finally:
         source_conn.close()
 
@@ -3126,8 +3398,15 @@ def _compact_lance_after_purge(
     semantic_chunk_count: int,
     lance_deleted: int,
 ) -> None:
-    """Physically clean deleted Lance fragments or leave semantic reads blocked."""
-    if semantic_chunk_count <= 0:
+    """Physically clean deleted Lance fragments or leave semantic reads blocked.
+
+    Also finishes a purge that failed after its deletions were committed: the
+    rerun finds no chunk left to purge, only the gate that purge closed.
+    """
+    health = _read_semantic_health(mirror) or {}
+    blocked = health.get("status") == "blocked"
+    unfinished = blocked and health.get("operation") in {"purge", "purge_compaction"}
+    if semantic_chunk_count <= 0 and lance_deleted <= 0 and not unfinished:
         return
     compacted = not _semantic_store_absent()
     if compacted:
@@ -3159,6 +3438,9 @@ def _compact_lance_after_purge(
             raise RuntimeError(
                 "semantic compaction failed; semantic search remains blocked"
             ) from None
+    if blocked and not unfinished:
+        # Another operation closed the gate and still has to reopen it.
+        return
     rebuilds_pending = db.has_pending_chunk_rebuilds(mirror)
     _set_semantic_index_health(
         mirror,
@@ -3170,6 +3452,23 @@ def _compact_lance_after_purge(
         **({"phase": "pending_chunk_rebuild"} if rebuilds_pending else {}),
     )
     mirror.commit()
+
+
+def _unquote_reactions_before_purge(mirror: sqlite3.Connection, cutoff_unix: float) -> None:
+    """Drop the quote from each kept reaction whose parent the purge will delete."""
+    quoting = [
+        (_without_reaction_quote(row["text"] or ""), int(row["rowid"]))
+        for row in mirror.execute(
+            "SELECT rowid,text,associated_message_guid FROM messages "
+            f"WHERE {message_types.tapback_sql()} AND date_unix>=?",
+            (cutoff_unix,),
+        )
+        if mirror.execute(
+            "SELECT 1 FROM messages WHERE guid=? AND date_unix<?",
+            (_reaction_parent_lookup_guid(row["associated_message_guid"]), cutoff_unix),
+        ).fetchone()
+    ]
+    mirror.executemany("UPDATE messages SET text=? WHERE rowid=?", quoting)
 
 
 def purge_before(cutoff_unix: float) -> tuple[int, int, int]:
@@ -3251,6 +3550,7 @@ def purge_before(cutoff_unix: float) -> tuple[int, int, int]:
                 )
                 mirror.commit()
 
+            _unquote_reactions_before_purge(mirror, cutoff_unix)
             db.redact_action_payloads_before(mirror, cutoff_unix)
             db.put_integration_state(mirror, _PURGE_CUTOFF_KEY, cutoff_unix)
             msg_cur = mirror.execute("DELETE FROM messages WHERE date_unix < ?", (cutoff_unix,))
@@ -3259,6 +3559,12 @@ def purge_before(cutoff_unix: float) -> tuple[int, int, int]:
                 f"DELETE FROM chunks WHERE chunk_id IN (SELECT chunk_id FROM {chunks_table})"
             )
             chunk_deleted = chunk_cur.rowcount
+            if not _semantic_store_absent():
+                # Once this commits, nothing else remembers which vectors hold
+                # purged text if the steps below fail.
+                queued_cursor = mirror.execute(f"SELECT chunk_id FROM {chunks_table}")
+                while rows := queued_cursor.fetchmany(config.DELETE_BATCH_SIZE):
+                    db.queue_vector_deletions(mirror, [str(row["chunk_id"]) for row in rows])
             affected_cursor = mirror.execute(
                 f"SELECT chat_id FROM {affected_table} ORDER BY chat_id"
             )
@@ -3282,7 +3588,7 @@ def purge_before(cutoff_unix: float) -> tuple[int, int, int]:
                 [str(row["chunk_id"]) for row in rows],
                 operation="purge",
             )
-        _drain_pending_vector_deletions(mirror, maintenance=True)
+        lance_deleted += _drain_pending_vector_deletions(mirror, maintenance=True)
         _compact_lance_after_purge(
             mirror,
             semantic_chunk_count,
@@ -3418,6 +3724,8 @@ def _parse_cli(argv: list[str]) -> argparse.Namespace:
 def _record_sync_error(exc: Exception) -> None:
     try:
         mirror = db.get_conn()
+        # Whatever the failed operation left open is not part of this record.
+        mirror.rollback()
         db.put_integration_state(
             mirror,
             "last_sync",
@@ -3516,8 +3824,8 @@ def _run_cli(args: argparse.Namespace) -> None:
             processed, rebuild = _rebuild_chats_and_clean_vectors(mirror, [])
             _reset_semantic_index_if_blocked(mirror)
             print(
-                f"Wrote {rebuild.written} and removed {rebuild.removed} chunks in "
-                f"{processed} affected chats so deleted content cannot remain indexed; "
+                f"Rebuilt {processed} affected chats ({rebuild.written} chunks written) "
+                "so deleted content cannot remain indexed; "
                 "unchanged chunks keep their embeddings."
             )
         return

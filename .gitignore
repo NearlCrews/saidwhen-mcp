@@ -14,6 +14,14 @@ data/
 *.sqlite3-journal
 *.lance
 lancedb/
+# A relative IMSG_DATA_DIR or IMSG_LOG_DIR puts these inside the checkout.
+sync_state.json
+scanner_state.json
+sync.lock
+.embedding_disclosure_acked
+.extraction_disclosure_acked
+*.log
+*.log.old
 
 # -- Secrets -----------------------------------------------------------------
 .env
@@ -68,7 +76,6 @@ ENV/
 *.bak
 *.orig
 *.rej
-*.log
 *.pid
 *.tmp
 .Trash/

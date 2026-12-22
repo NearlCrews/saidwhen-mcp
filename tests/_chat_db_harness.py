@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from saidwhen import config
+from saidwhen import config, sync
 from saidwhen.store import db
 
 BASE_APPLE_NS = 700_000_000 * 10**9
@@ -104,6 +104,38 @@ def join_message(path: Path, chat_id: int, rowid: int) -> None:
             "INSERT INTO chat_message_join(chat_id,message_id) VALUES(?,?)",
             (chat_id, rowid),
         )
+
+
+def add_reaction(
+    path: Path,
+    rowid: int,
+    parent_rowid: int,
+    *,
+    reaction_type: int = 2000,
+    is_from_me: int = 0,
+    text: str | None = None,
+) -> None:
+    """Add a tapback on one message, stored under the chat's other participant."""
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "INSERT INTO message(ROWID,guid,date,is_from_me,text,service,handle_id,"
+            "associated_message_guid,associated_message_type) VALUES(?,?,?,?,?,'iMessage',1,?,?)",
+            (
+                rowid,
+                f"guid-{rowid}",
+                BASE_APPLE_NS + rowid * DAY_NS,
+                is_from_me,
+                text,
+                f"p:0/guid-{parent_rowid}",
+                reaction_type,
+            ),
+        )
+        conn.execute("INSERT INTO chat_message_join(chat_id,message_id) VALUES(1,?)", (rowid,))
+
+
+def make_revision_sweep_due() -> None:
+    """Let the next routine sync recheck every row, not only recent ones."""
+    sync.save_state(sync.load_state() | {"last_revision_sweep_unix": 0.0})
 
 
 def stamp_edit(path: Path, rowid: int, *, date_edited_ns: int) -> None:

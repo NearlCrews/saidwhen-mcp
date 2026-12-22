@@ -1,5 +1,6 @@
 """``google_api`` — auth bootstrap, refresh, service caching."""
 
+import http.client
 import importlib
 import json
 import stat
@@ -493,6 +494,8 @@ def test_google_transport_errors_cover_offline_and_refresh_failures(google_api_m
         RefreshError("revoked"),
         TransportError("reset"),
         TimeoutError("slow"),
+        http.client.IncompleteRead(b"", 5),
+        http.client.BadStatusLine("garbled"),
         google_api_module.GoogleAuthError("no token"),
     ):
         assert isinstance(error, google_api_module.TRANSPORT_ERRORS)
@@ -690,6 +693,72 @@ def test_body_at_the_limit_is_returned_and_the_connection_reused(scripted_transp
     assert len(scripted_transport["sent"]) == 2
 
 
+@pytest.mark.parametrize("sent_bytes", [0, 3], ids=["empty", "partial"])
+def test_body_shorter_than_its_declared_length_is_an_error(scripted_transport, sent_bytes):
+    """httplib2 would otherwise hand the cut body back as a complete answer."""
+    scripted_transport["reply"] = _reply(["Content-Length: 8"], b"12345678"[:sent_bytes])
+    transport = scripted_transport["transport"]
+
+    with pytest.raises(http.client.IncompleteRead):
+        transport.request("https://www.googleapis.com/test")
+
+    assert len(scripted_transport["sent"]) == 1
+    # The broken connection is dropped, so the next call starts on a new one.
+    scripted_transport["reply"] = _reply(["Content-Length: 8"], b"12345678")
+    assert transport.request("https://www.googleapis.com/test")[1] == b"12345678"
+    assert len(scripted_transport["sockets"]) == 2
+    assert len(scripted_transport["sent"]) == 2
+
+
+_CUT_REPLIES = {
+    "declared-length": _reply(["Content-Length: 40"], b'{"connections": ['),
+    "chunked": _reply(["Transfer-Encoding: chunked"], b"28\r\n" + b'{"connections": ['),
+    "status-line": b"garbled\r\n\r\n",
+}
+
+
+@pytest.mark.parametrize("reply", _CUT_REPLIES.values(), ids=_CUT_REPLIES.keys())
+def test_cut_or_garbled_reply_fails_only_the_google_contact_refresh(
+    scripted_transport, google_api_module, monkeypatch, capsys, reply
+):
+    """A sync must keep Apple names and build chunks when Google's answer breaks."""
+    from google.oauth2.credentials import Credentials
+
+    from saidwhen.store import db
+
+    monkeypatch.setattr(google_api_module, "GOOGLE_MAX_RESPONSE_BYTES", 1024)
+    service = google_api_module._build_service("people", "v1", Credentials("synthetic"))
+    monkeypatch.setattr(google_api_module, "get_people_service", lambda **_: service)
+    scripted_transport["reply"] = reply
+
+    snapshot = db._load_google_contacts()
+
+    assert snapshot.ok is False
+    warning = capsys.readouterr().err
+    assert "Google People API failed" in warning
+    assert "connections" not in warning
+
+
+@pytest.mark.parametrize("reply", _CUT_REPLIES.values(), ids=_CUT_REPLIES.keys())
+def test_cut_or_garbled_calendar_reply_keeps_the_documented_outcomes(
+    scripted_transport, google_api_module, monkeypatch, capsys, reply
+):
+    from google.oauth2.credentials import Credentials
+
+    from saidwhen import config
+    from saidwhen.actions import scanner
+
+    monkeypatch.setattr(google_api_module, "GOOGLE_MAX_RESPONSE_BYTES", 1024)
+    service = google_api_module._build_service("calendar", "v3", Credentials("synthetic"))
+    monkeypatch.setattr(google_api_module, "get_calendar_service", lambda **_: service)
+    monkeypatch.setattr(config, "CALENDAR_ID", "primary")
+    scripted_transport["reply"] = reply
+
+    assert scanner.backfill_event("event-id", dry_run=True) == 2
+    assert scanner._patch_event_description("event-id", "updated") is False
+    assert "connections" not in capsys.readouterr().err
+
+
 def test_caller_supplied_connection_type_is_kept(monkeypatch, google_api_module):
     captured = {}
 
@@ -706,3 +775,53 @@ def test_caller_supplied_connection_type_is_kept(monkeypatch, google_api_module)
     assert captured["connection_type"] is google_api_module._BoundedHTTPConnection
     transport.request("https://www.googleapis.com/test", connection_type=dict)
     assert captured["connection_type"] is dict
+
+
+@pytest.mark.parametrize("action", ["login", "logout"])
+def test_unusable_auth_directory_is_reported_without_its_path(
+    google_api_module, tmp_path, monkeypatch, capsys, action
+):
+    not_a_directory = tmp_path / "local-account-name"
+    not_a_directory.write_text("", encoding="utf-8")
+    monkeypatch.setattr(google_api_module, "_AUTH_DIR", not_a_directory)
+
+    assert google_api_module.main([action]) == 1
+
+    captured = capsys.readouterr()
+    assert "FileExistsError" in captured.err
+    assert "local-account-name" not in captured.out + captured.err
+
+
+def test_unusable_auth_directory_is_an_auth_error_for_callers(
+    google_api_module, tmp_path, monkeypatch
+):
+    not_a_directory = tmp_path / "local-account-name"
+    not_a_directory.write_text("", encoding="utf-8")
+    monkeypatch.setattr(google_api_module, "_AUTH_DIR", not_a_directory)
+
+    with pytest.raises(google_api_module.GoogleAuthError, match="FileExistsError") as caught:
+        google_api_module.get_credentials(interactive=False)
+    assert "local-account-name" not in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    ("error", "status", "message"),
+    [
+        (LookupError("private detail"), 1, "LookupError"),
+        (KeyboardInterrupt(), 130, "interrupted"),
+    ],
+    ids=["unexpected", "interrupt"],
+)
+def test_command_boundary_hides_details(
+    google_api_module, monkeypatch, capsys, error, status, message
+):
+    def fail(**_kwargs):
+        raise error
+
+    monkeypatch.setattr(google_api_module, "get_credentials", fail)
+
+    assert google_api_module.main(["login"]) == status
+
+    stderr = capsys.readouterr().err
+    assert message in stderr
+    assert "private detail" not in stderr

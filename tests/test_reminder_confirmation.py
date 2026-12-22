@@ -116,7 +116,126 @@ def test_lookup_matches_the_title_and_the_notes_without_the_excerpt(mirror, remi
     assert title == reminder_script_fields(written)["title"]
     assert "earlier line" in notes
     assert "earlier line" not in notes_head
-    assert notes.startswith(notes_head + "\n")
+    assert notes.startswith(notes_head)
+    assert "From iMessage conversation on " in notes_head
+
+
+@pytest.mark.parametrize("excerpt_lines", [0, 4], ids=["no-excerpt", "excerpt"])
+def test_lookup_still_matches_after_a_late_message_arrives(
+    mirror, reminder, monkeypatch, excerpt_lines
+):
+    """It changes the excerpt, and the message count and time span before it."""
+    monkeypatch.setattr(config, "ACTION_EXCERPT_MAX_MESSAGES", excerpt_lines)
+    written = capture_reminder_command(monkeypatch)
+    assert action_scanner.create_reminder(reminder)
+    notes = reminder_script_fields(written)["notes"]
+    db.upsert_messages(mirror, [mirror_message(3, "late line", date_unix=ACTION_TS - 120)])
+    mirror.commit()
+
+    looked_up = capture_reminder_command(monkeypatch)
+    assert action_delivery.find_reminder(reminder) is None
+
+    (notes_head,) = looked_up[5:]
+    assert notes.startswith(notes_head)
+
+
+@pytest.mark.parametrize("writer_has_remindctl", [True, False])
+def test_lookup_matches_a_place_whichever_helper_wrote_it(
+    mirror, reminder, monkeypatch, writer_has_remindctl
+):
+    reminder.location = "Example Market"
+    written = capture_reminder_command(monkeypatch)
+    monkeypatch.setattr(action_delivery, "_remindctl_available", lambda: writer_has_remindctl)
+    assert action_scanner.create_reminder(reminder)
+    notes = (
+        written[written.index("--notes") + 1]
+        if writer_has_remindctl
+        else reminder_script_fields(written)["notes"]
+    )
+
+    looked_up = capture_reminder_command(monkeypatch)
+    monkeypatch.setattr(action_delivery, "_remindctl_available", lambda: not writer_has_remindctl)
+    assert action_delivery.find_reminder(reminder) is None
+
+    assert sum(notes.startswith(head) for head in looked_up[5:]) == 1
+
+
+def _found_ids(monkeypatch, *reminder_ids: str) -> None:
+    def _run(cmd, **_kwargs):
+        return bounded_subprocess.ProcessResult(
+            args=tuple(cmd), returncode=0, stdout="\n".join(reminder_ids).encode(), stderr=b""
+        )
+
+    monkeypatch.setattr(bounded_subprocess, "run", _run)
+
+
+_OTHER_ID = _REMINDER_ID[:-1] + "E"
+
+
+def _pill_reminders(mirror) -> list[action_scanner.Action]:
+    """ "Take the pill on the 10th and the 17th": two reminders that look alike."""
+    db.upsert_messages(mirror, [mirror_message(2, "synthetic trigger", date_unix=ACTION_TS)])
+    mirror.commit()
+    pills = [
+        make_action(
+            type="reminder",
+            title="Take the pill",
+            date=f"2026-08-{day}",
+            time=None,
+            source_rowids=[2],
+            candidate_ordinal=ordinal,
+        )
+        for ordinal, day in enumerate((10, 17))
+    ]
+    action_scanner._reserve_action_batches(mirror, pills, [2])
+    return pills
+
+
+def test_lookup_does_not_claim_a_reminder_recorded_for_another_action(mirror, monkeypatch):
+    first, second = _pill_reminders(mirror)
+    action_scanner._mark_action_created(
+        mirror, action_scanner._action_fingerprint(first), _REMINDER_ID
+    )
+
+    _found_ids(monkeypatch, _REMINDER_ID)
+    assert action_delivery.find_reminder(second) is None
+
+    _found_ids(monkeypatch, _REMINDER_ID, _OTHER_ID)
+    assert action_delivery.find_reminder(second) == _OTHER_ID
+
+
+def test_lookup_cannot_tell_when_a_sibling_was_written_without_an_id(mirror, monkeypatch):
+    first, second = _pill_reminders(mirror)
+    action_scanner._mark_action_created(mirror, action_scanner._action_fingerprint(first), None)
+    _found_ids(monkeypatch, _REMINDER_ID)
+
+    with pytest.raises(action_delivery.ReminderLookupError):
+        action_delivery.find_reminder(second)
+
+
+def test_a_sibling_not_yet_written_leaves_the_answer_clear(mirror, monkeypatch):
+    first, _second = _pill_reminders(mirror)
+    _found_ids(monkeypatch, _REMINDER_ID)
+
+    assert action_delivery.find_reminder(first) == _REMINDER_ID
+
+
+def test_failed_write_beside_a_written_sibling_is_tried_again(mirror, monkeypatch):
+    first, second = _pill_reminders(mirror)
+    attempts: list[str] = []
+
+    def _process(action, *, dry_run=False, event_id=None):
+        attempts.append(action.date)
+        return {1: _REMINDER_ID, 2: False, 3: _OTHER_ID}[len(attempts)]
+
+    monkeypatch.setattr(action_scanner, "process_action", _process)
+    _found_ids(monkeypatch, _REMINDER_ID)
+
+    assert action_scanner._deliver_actions([first, second], dry_run=False) is False
+
+    assert attempts == ["2026-08-10", "2026-08-17", "2026-08-17"]
+    assert _ledger_row(mirror, first)["external_id"] == _REMINDER_ID
+    assert _ledger_row(mirror, second)["external_id"] == _OTHER_ID
 
 
 @pytest.mark.parametrize(

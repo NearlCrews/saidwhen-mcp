@@ -162,7 +162,12 @@ def test_any_terms_expression_keeps_negated_operands_excluded():
     assert search._any_terms_expression("dinner NOT friday") == '("dinner"*) NOT "friday"'
     assert (
         search._any_terms_expression('pizza NOT "thin crust" pasta NOT soup*')
-        == '("pizza"* OR "pasta"*) NOT "thin crust" NOT "soup"'
+        == '("pizza"* OR "pasta"*) NOT "thin crust" NOT "soup"*'
+    )
+    # A parenthesised group is excluded as a whole.
+    assert (
+        search._any_terms_expression("dinner NOT (friday OR saturday night) lunch")
+        == '("dinner"* OR "lunch"*) NOT ("friday" OR ("saturday" AND "night"))'
     )
     # NOT inside a quoted phrase is literal text, not the operator.
     assert search._any_terms_expression('"do NOT call" dana') == '"call"* OR "dana"*'

@@ -30,6 +30,7 @@ def _stub_sync_phases(monkeypatch, source, *, state, rebuild):
     monkeypatch.setattr(sync, "_load_purge_cutoff", lambda _mirror: 0.0)
     monkeypatch.setattr(sync, "_load_sync_address_book", lambda _mirror: {})
     monkeypatch.setattr(sync, "_open_message_source", lambda: source)
+    monkeypatch.setattr(sync, "_reject_replaced_source", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(sync, "_sync_chat_phase", lambda *_args: [])
     monkeypatch.setattr(sync, "_sync_message_phase", lambda *_args, **_kwargs: [])
     monkeypatch.setattr(
@@ -1485,17 +1486,7 @@ def test_purge_rebuilds_straddling_chunk_and_persists_policy(
     )
     mirror.commit()
 
-    class FakeTable:
-        def __init__(self):
-            self.filters: list[str] = []
-            self.optimize_kwargs: dict[str, object] | None = None
-
-        def delete(self, predicate: str) -> None:
-            self.filters.append(predicate)
-
-        def count_rows(self, predicate: str | None = None) -> int:
-            return 0
-
+    class CheckingTable(FakeLanceTable):
         def optimize(self, **kwargs) -> None:
             health = json.loads(
                 mirror.execute(
@@ -1505,9 +1496,9 @@ def test_purge_rebuilds_straddling_chunk_and_persists_policy(
             )
             assert health["status"] == "blocked"
             assert health["phase"] == "pending_compaction"
-            self.optimize_kwargs = kwargs
+            super().optimize(**kwargs)
 
-    table = FakeTable()
+    table = CheckingTable([chunk["chunk_id"] for chunk in old_chunks])
     monkeypatch.setattr(sync, "get_lance_table", lambda: table)
     msg_n, chunk_n, lance_n = sync.purge_before(150.0)
 
@@ -1532,11 +1523,10 @@ def test_purge_rebuilds_straddling_chunk_and_persists_policy(
     assert action_row["payload_json"] is None
     assert action_row["status"] == "needs_review"
     assert mirror.execute("PRAGMA secure_delete").fetchone()[0] == 1
-    assert table.filters
-    assert table.optimize_kwargs == {
-        "cleanup_older_than": sync.timedelta(0),
-        "delete_unverified": True,
-    }
+    assert table.vectors == {}
+    assert table.optimize_calls == [
+        {"cleanup_older_than": sync.timedelta(0), "delete_unverified": True}
+    ]
     assert health["status"] == "ready"
     assert health["operation"] == "purge"
     assert health["compacted"] is True
@@ -1621,13 +1611,7 @@ def test_purge_compaction_failure_keeps_semantic_search_blocked(
     )
     mirror.commit()
 
-    class FailingCompactionTable:
-        def delete(self, predicate: str) -> None:
-            pass
-
-        def count_rows(self, predicate: str | None = None) -> int:
-            return 0
-
+    class FailingCompactionTable(FakeLanceTable):
         def optimize(self, **kwargs) -> None:
             raise OSError("private storage detail")
 
@@ -1797,7 +1781,6 @@ def test_source_deletion_commits_rebuild_queue_that_blocks_semantic_reads(mirror
     # separate health label is written.
     mirror.rollback()
     assert db.pending_chunk_rebuild_chat_ids(mirror) == [1]
-    assert db.chunk_rebuild_deletion_floors(mirror) == {1: 100.0}
     assert search._semantic_index_health(mirror)[0] is True
 
 
@@ -1825,10 +1808,8 @@ def test_crashed_source_deletion_queue_rebuilds_before_semantic_work(
 
     assert result["deleted"] == 1
     assert db.pending_chunk_rebuild_chat_ids(mirror) == [1]
-    assert (
-        "private deleted text"
-        in mirror.execute("SELECT document FROM chunks").fetchone()["document"]
-    )
+    # The chunk that held the deleted text left in the same transaction.
+    assert mirror.execute("SELECT COUNT(*) FROM chunks").fetchone()[0] == 0
 
     events: list[str] = []
     real_rebuild = sync._rebuild_synced_chunks
@@ -1911,10 +1892,8 @@ def test_crashed_retraction_and_move_queue_prior_and_current_chats(
     assert (
         mirror.execute("SELECT text FROM messages WHERE rowid=1").fetchone()["text"] == "[unsent]"
     )
-    assert (
-        "private retracted text"
-        in mirror.execute("SELECT document FROM chunks WHERE chat_id=1").fetchone()["document"]
-    )
+    # The prior chat's chunk left in the same transaction as the message.
+    assert mirror.execute("SELECT COUNT(*) FROM chunks").fetchone()[0] == 0
 
     events: list[str] = []
     real_rebuild = sync._rebuild_synced_chunks
@@ -2608,6 +2587,7 @@ def test_sync_coordinator_runs_completion_phases_and_closes_source(mirror, monke
         "apply_source_deletions": True,
         "allow_mass_delete": True,
         "revision_scan_from_rowid": 0,
+        "unsettled_from_rowid": None,
     }
     assert captured["force_fts_rebuild"] is True
     assert captured["success_args"] == (True, source)

@@ -22,12 +22,17 @@ _USER_PATH_RE = re.compile(re.escape("/" + "Users/") + r"([^/\s\"'<>]+)")
 _ALLOWED_EXAMPLE_DOMAINS = {"example.com", "example.net", "example.org", "example.test"}
 _ALLOWED_USER_PATHS = {"alice", "example", "private"}
 _FORBIDDEN_EXACT_NAMES = {
+    ".embedding_disclosure_acked",
     ".env",
+    ".extraction_disclosure_acked",
     "calendar_token.json",
     "chat.db",
     "client_secret.json",
     "contacts_token.json",
     "imessages.db",
+    "scanner_state.json",
+    "sync.lock",
+    "sync_state.json",
     "token.json",
 }
 _FORBIDDEN_SUFFIXES = {
@@ -41,6 +46,7 @@ _FORBIDDEN_SUFFIXES = {
     ".keystore",
     ".lance",
     ".log",
+    ".log.old",
     ".p12",
     ".pem",
     ".pfx",
@@ -111,6 +117,12 @@ def _forbidden_path(relative: Path) -> bool:
         Path("credentials-local.json"),
         Path("archive.sqlite-wal"),
         Path("runtime.log"),
+        Path("logs/saidwhen-sync.log.old"),
+        Path("archive/sync_state.json"),
+        Path("archive/scanner_state.json"),
+        Path("archive/sync.lock"),
+        Path("archive/.embedding_disclosure_acked"),
+        Path("archive/.extraction_disclosure_acked"),
     ],
 )
 def test_private_path_shapes_are_forbidden(relative: Path) -> None:

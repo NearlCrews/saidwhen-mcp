@@ -58,10 +58,10 @@ _GOOGLE_AUTH_URI = "https://accounts.google.com/o/oauth2/auth"
 _GOOGLE_TOKEN_URI = "https://oauth2.googleapis.com/token"  # noqa: S105 - public endpoint
 
 
-_auth_dir_raw = os.getenv("IMSG_GOOGLE_AUTH_DIR", "").strip()
-_AUTH_DIR = Path(_auth_dir_raw or str(Path.home() / ".config" / "saidwhen")).expanduser()
-if not _AUTH_DIR.is_absolute():
-    _AUTH_DIR = config.ROOT_DIR / _AUTH_DIR
+_AUTH_DIR = config.path_setting(
+    "IMSG_GOOGLE_AUTH_DIR",
+    os.getenv("IMSG_GOOGLE_AUTH_DIR", "").strip() or "~/.config/saidwhen",
+)
 _CLIENT_SECRET_PATH = _AUTH_DIR / "client_secret.json"
 _CONTACTS_TOKEN_PATH = _AUTH_DIR / "contacts_token.json"
 _CALENDAR_TOKEN_PATH = _AUTH_DIR / "calendar_token.json"
@@ -79,11 +79,13 @@ class GoogleAuthError(RuntimeError):
 # Failures one authorized API call can raise besides ``HttpError``: this
 # module's auth errors, google-auth refresh/transport errors raised by
 # ``AuthorizedHttp`` mid-call, httplib2 errors that are not ``OSError``
-# (``ServerNotFoundError`` when offline, ``RedirectLimit``), and socket errors.
+# (``ServerNotFoundError`` when offline, ``RedirectLimit``), replies that are
+# cut off or not HTTP (``IncompleteRead``, ``BadStatusLine``), and socket errors.
 TRANSPORT_ERRORS: tuple[type[Exception], ...] = (
     GoogleAuthError,
     GoogleLibraryAuthError,
     httplib2.HttpLib2Error,
+    http.client.HTTPException,
     OSError,
 )
 # Every failure one authorized API call's ``execute()`` can raise.
@@ -293,7 +295,7 @@ def get_credentials(
     """
     try:
         config.secure_dir(_AUTH_DIR)
-    except RuntimeError as e:
+    except (OSError, RuntimeError) as e:
         raise GoogleAuthError(
             f"Unable to secure Google auth directory ({type(e).__name__})"
         ) from None
@@ -388,6 +390,9 @@ class _BoundedHTTPResponse(http.client.HTTPResponse):
     :meth:`_BoundedHttp.request` sees anything. Refusing here means an
     oversized or compressed body is never held in memory. The error is
     raised outside httplib2's retry loop, so the request is not sent again.
+
+    A bounded read also returns a cut-off body as if it were complete, so a
+    body shorter than its declared length is reported here.
     """
 
     def read(self, amt: int | None = None) -> bytes:
@@ -402,6 +407,8 @@ class _BoundedHTTPResponse(http.client.HTTPResponse):
         content = super().read(GOOGLE_MAX_RESPONSE_BYTES + 1)
         if len(content) > GOOGLE_MAX_RESPONSE_BYTES:
             raise _ResponseRefusedError(_RESPONSE_TOO_LARGE)
+        if self.length:
+            raise http.client.IncompleteRead(content, self.length)
         return content
 
 
@@ -447,9 +454,9 @@ class _BoundedHttp(httplib2.Http):
                 redirections=redirections,
                 connection_type=connection_type,
             )
-        except _ResponseRefusedError:
-            # The refused body is still unread on its connection, which must
-            # not carry another request.
+        except (_ResponseRefusedError, http.client.HTTPException):
+            # The refused or cut-off body is still pending on its connection,
+            # which must not carry another request.
             for connection in self.connections.values():
                 connection.close()
             raise
@@ -557,6 +564,22 @@ def close_services() -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Run the ``saidwhen-google`` command without ever printing private paths."""
+    try:
+        return _run_command(argv)
+    except KeyboardInterrupt:
+        print("ERROR: Google credential command interrupted.", file=sys.stderr)
+        return 130
+    except Exception as error:  # noqa: BLE001  # CLI boundary; message never leaks private data
+        print(
+            f"ERROR: {type(error).__name__}: Google credential command failed. "
+            "Check the Google auth directory and its permissions.",
+            file=sys.stderr,
+        )
+        return 1
+
+
+def _run_command(argv: list[str] | None) -> int:
     """Authenticate or remove service-specific Google OAuth tokens."""
     parser = argparse.ArgumentParser(description="Manage Google OAuth credentials")
     parser.add_argument(
@@ -573,9 +596,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         config.secure_dir(_AUTH_DIR)
-    except RuntimeError as e:
+    except (OSError, RuntimeError) as e:
         print(
-            f"Google authentication directory is unsafe ({type(e).__name__}).",
+            f"Google authentication directory is unsafe or unusable ({type(e).__name__}).",
             file=sys.stderr,
         )
         return 1

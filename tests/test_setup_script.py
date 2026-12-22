@@ -144,3 +144,21 @@ def test_setup_refuses_a_symlinked_vector_store(staged: _Staged) -> None:
     assert "refusing symlinked private data directory" in result.stderr
     assert _mode(elsewhere) == 0o755
     assert list(elsewhere.iterdir()) == []
+
+
+def test_setup_finds_its_checkout_with_cdpath_exported(staged: _Staged) -> None:
+    base = staged.project.parent
+    relative = str((staged.project / "setup.sh").relative_to(base))
+
+    result = subprocess.run(
+        [relative, "--help"],
+        cwd=base,
+        env={**staged.env, "CDPATH": str(base)},
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "Usage: ./setup.sh" in result.stdout

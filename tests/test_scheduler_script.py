@@ -176,7 +176,9 @@ def test_scheduler_install_and_uninstall_with_temp_home_and_mock_launchctl(
     fake_bin.mkdir()
     calls = base / "launchctl.calls"
     launchctl = fake_bin / "launchctl"
-    launchctl.write_text(f'#!/bin/sh\necho "$*" >> "{calls}"\n', encoding="utf-8")
+    launchctl.write_text(
+        f'#!/bin/sh\necho "$*" >> "{calls}"\n[ "$1" != print ]\n', encoding="utf-8"
+    )
     launchctl.chmod(0o700)
     env = {"HOME": str(home), "PATH": f"{fake_bin}:/usr/bin:/bin:/usr/sbin:/sbin"}
     scheduler = project / "scripts" / "scheduler.sh"
@@ -235,7 +237,8 @@ def _scheduler_project(base: Path) -> tuple[Path, Path, dict[str, str]]:
     fake_bin = base / "bin"
     fake_bin.mkdir()
     launchctl = fake_bin / "launchctl"
-    launchctl.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    # No job is loaded, and every other call succeeds.
+    launchctl.write_text('#!/bin/sh\n[ "$1" != print ]\n', encoding="utf-8")
     launchctl.chmod(0o700)
     env = {"HOME": str(home), "PATH": f"{fake_bin}:/usr/bin:/bin:/usr/sbin:/sbin"}
     return project, home, env
@@ -322,3 +325,129 @@ def test_runner_prepares_the_log_directory_the_agent_exports(tmp_path):
     assert result.stdout.strip() == "saidwhen-sync"
     assert custom.stat().st_mode & 0o777 == 0o700
     assert not (home / "Library" / "Logs").exists()
+
+
+def _install_over_a_stopping_job(
+    base: Path, *, prints_loaded: int, bootstrap_failures: int
+) -> tuple[subprocess.CompletedProcess[str], list[str], Path]:
+    """Install while launchd still lists the old job, then still refuses the new one.
+
+    The mock answers ``print`` with "loaded" and ``bootstrap`` with launchd's
+    error 5 the given number of times. The delay between attempts is zero.
+    """
+    project, home, env = _scheduler_project(base)
+    calls = base / "launchctl.calls"
+    (base / "bin" / "launchctl").write_text(
+        "#!/bin/sh\n"
+        f'echo "$1" >> "{calls}"\n'
+        f'count=$(grep -c "^$1\\$" "{calls}")\n'
+        'case "$1" in\n'
+        f'    print) [ "$count" -le {prints_loaded} ] ;;\n'
+        "    bootstrap)\n"
+        f'        if [ "$count" -le {bootstrap_failures} ]; then\n'
+        '            echo "Bootstrap failed: 5: Input/output error" >&2\n'
+        "            exit 5\n"
+        "        fi ;;\n"
+        "esac\n",
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [str(project / "scripts" / "scheduler.sh"), "install", "sync"],
+        env={**env, "IMSG_SCHEDULER_RETRY_SECONDS": "0"},
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    target = home / "Library" / "LaunchAgents" / "local.saidwhen-sync.plist"
+    return result, calls.read_text(encoding="utf-8").splitlines(), target
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="scheduler uses BSD stat and plutil")
+def test_reinstall_waits_for_the_old_job_and_retries_the_new_one(tmp_path):
+    result, calls, target = _install_over_a_stopping_job(
+        tmp_path.resolve(), prints_loaded=3, bootstrap_failures=2
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert calls == ["bootout", *["print"] * 4, *["bootstrap"] * 3]
+    assert "Installed local.saidwhen-sync" in result.stdout
+    # launchd's error was dealt with, so it is not shown.
+    assert result.stderr == ""
+    assert target.is_file()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="scheduler uses BSD stat and plutil")
+def test_reinstall_gives_up_after_bounded_attempts_with_an_explanation(tmp_path):
+    result, calls, target = _install_over_a_stopping_job(
+        tmp_path.resolve(), prints_loaded=1000, bootstrap_failures=1000
+    )
+
+    assert result.returncode == 1
+    # One second apart by default, so an install adds less than 15 seconds.
+    assert calls.count("print") + calls.count("bootstrap") <= 15
+    assert calls.count("bootstrap") > 1
+    assert "Installed" not in result.stdout
+    assert "Bootstrap failed: 5" in result.stderr
+    assert "local.saidwhen-sync" in result.stderr
+    assert "--install-scheduler" in result.stderr
+    assert target.is_file()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="runner uses BSD stat")
+def test_runner_rotates_an_oversized_log_in_place(tmp_path):
+    """launchd holds the log open, so the file keeps its inode when it is emptied."""
+    project, home, env = _scheduler_project(tmp_path.resolve())
+    python = project / ".venv" / "bin" / "python"
+    python.parent.mkdir(parents=True)
+    for command in (python, python.with_name("saidwhen-sync")):
+        command.write_text("#!/bin/sh\necho this run\n", encoding="utf-8")
+        command.chmod(0o700)
+    logs = home / "Library" / "Logs" / "saidwhen"
+    logs.mkdir(parents=True)
+    log = logs / "saidwhen-sync.log"
+    earlier = b"earlier run\n" * 1_000_000
+    log.write_bytes(earlier)
+    log.chmod(0o644)
+    inode = log.stat().st_ino
+
+    with log.open("ab") as launchd_descriptor:
+        result = subprocess.run(
+            [str(project / "scripts" / "saidwhen-sync-runner.sh")],
+            env=env,
+            stdout=launchd_descriptor,
+            stderr=subprocess.PIPE,
+            timeout=30,
+            check=False,
+        )
+
+    assert result.returncode == 0, result.stderr
+    assert log.read_bytes() == b"this run\n"
+    assert log.stat().st_ino == inode
+    rotated = logs / "saidwhen-sync.log.old"
+    assert rotated.read_bytes() == earlier
+    assert log.stat().st_mode & 0o777 == rotated.stat().st_mode & 0o777 == 0o600
+    # The temporary copy was renamed, not left behind.
+    assert sorted(path.name for path in logs.iterdir()) == [log.name, rotated.name]
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="scripts use BSD stat and plutil")
+@pytest.mark.parametrize("kind", KINDS)
+def test_scripts_find_their_project_with_cdpath_exported(tmp_path, kind):
+    """``cd`` prints the directory it finds through CDPATH, which spoils ``$(cd ... && pwd)``."""
+    base = tmp_path.resolve()
+    _, runner_name = KINDS[kind]
+    project, _, env = _scheduler_project(base)
+    shutil.copy2(ROOT / "scripts" / runner_name, project / "scripts" / runner_name)
+    env = {**env, "CDPATH": str(base)}
+
+    def run(*command: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            command, cwd=base, env=env, capture_output=True, text=True, timeout=30, check=False
+        )
+
+    status = run("project/scripts/scheduler.sh", "status", kind)
+    assert "is not loaded" in status.stderr
+    # No virtual environment is staged; naming the expected one proves the path.
+    runner = run(f"project/scripts/{runner_name}")
+    assert f"Project Python not found at {project}/.venv/bin/python" in runner.stderr

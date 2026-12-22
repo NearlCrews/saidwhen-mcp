@@ -123,7 +123,10 @@ def test_v17_is_idempotent_and_keeps_existing_queue_floors(mirror):
             {**duplicate, "chunk_id": "1_0_b", "document": "b"},
         ],
     )
-    db.queue_chunk_rebuilds(mirror, [1], reason="source_deletion", deleted_from={1: 5.0})
+    mirror.execute(
+        "INSERT INTO chunk_rebuild_queue(chat_id,reason,queued_unix,deleted_from_unix) "
+        "VALUES(1,'source_deletion',1.0,5.0)"
+    )
 
     db._migrate_v17_queue_duplicate_chunk_chats(mirror)
     db._migrate_v17_queue_duplicate_chunk_chats(mirror)

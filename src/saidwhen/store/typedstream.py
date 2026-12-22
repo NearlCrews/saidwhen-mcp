@@ -88,12 +88,11 @@ def decode(blob: object) -> str | None:
     if byte_order is None:
         return None
 
-    # Scan for an NSString/NSMutableString class tag; the plaintext body
-    # follows (with some class-version bookkeeping in between).
-    anchor = max(
-        blob.find(b"NSMutableString"),
-        blob.find(b"NSString"),
-    )
+    # Scan for the first NSString/NSMutableString class tag; the plaintext
+    # body follows (with some class-version bookkeeping in between). A later
+    # match can be the body itself mentioning a class name.
+    positions = (blob.find(b"NSMutableString"), blob.find(b"NSString"))
+    anchor = min((position for position in positions if position >= 0), default=-1)
     if anchor < 0:
         return None
 

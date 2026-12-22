@@ -486,3 +486,45 @@ def test_filtered_rows_do_not_use_up_the_context_limit(mirror, monkeypatch):
 
     assert [m["rowid"] for m in out] == [1, 2]
     assert "context_truncated" not in out[0]
+
+
+def test_through_ts_adds_the_messages_inside_and_after_the_burst(mirror):
+    base = 1_700_000_000.0
+    _insert_msg(mirror, 1, "before", base - 60)
+    _insert_msg(mirror, 2, "first trigger", base)
+    _insert_msg(mirror, 3, "my reply between them", base + 60, is_from_me=1)
+    _insert_msg(mirror, 4, "last trigger", base + 120)
+    _insert_msg(mirror, 5, "my reply after them", base + 180, is_from_me=1)
+    _insert_msg(mirror, 6, "last moment inside", base + 120 + 15 * 60 - 1)
+    _insert_msg(mirror, 7, "first moment outside", base + 120 + 15 * 60)
+    _insert_msg(mirror, 8, "another chat", base + 60, chat_id=2)
+    mirror.commit()
+
+    out = bursts.fetch_burst_context(
+        1, before_ts=base, lookback_min=15, through_ts=base + 120, exclude_rowids=[2, 4]
+    )
+
+    assert [m["rowid"] for m in out] == [1, 3, 5, 6]
+    assert all(m["is_context"] for m in out)
+
+
+def test_through_ts_keeps_the_messages_nearest_to_the_burst(mirror, monkeypatch):
+    base = 1_700_000_000.0
+    monkeypatch.setattr(config, "ACTION_CONTEXT_MAX_MESSAGES", 3)
+    _insert_msg(mirror, 1, "far before", base - 200)
+    _insert_msg(mirror, 2, "near before", base - 50)
+    _insert_msg(mirror, 3, "inside", base + 60)
+    _insert_msg(mirror, 4, "near after", base + 120 + 40)
+    _insert_msg(mirror, 5, "far after", base + 120 + 100)
+    mirror.commit()
+
+    out = bursts.fetch_burst_context(1, before_ts=base, through_ts=base + 120)
+
+    assert [m["rowid"] for m in out] == [2, 3, 4]
+    assert all(m["context_truncated"] for m in out)
+
+
+@pytest.mark.parametrize("through", [float("nan"), float("inf"), "soon", True])
+def test_fetch_burst_context_rejects_invalid_through_timestamp(mirror, through):
+    with pytest.raises(ValueError, match="through_ts"):
+        bursts.fetch_burst_context(1, before_ts=1_700_000_000.0, through_ts=through)

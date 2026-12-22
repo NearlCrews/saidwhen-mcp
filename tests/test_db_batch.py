@@ -1,6 +1,7 @@
 """``db.upsert_messages`` / ``db.upsert_chunks`` — batched executemany."""
 
 import os
+import re
 import sqlite3
 import stat
 
@@ -47,7 +48,7 @@ def test_migrations_refuse_newer_unknown_schema():
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA user_version=999")
 
-    with pytest.raises(RuntimeError, match="newer than this checkout"):
+    with pytest.raises(db.MirrorSchemaTooNewError, match="newer than this checkout"):
         db._run_migrations(conn)
 
 
@@ -182,7 +183,7 @@ def test_get_conn_refuses_future_schema_before_ensuring_tables(
     monkeypatch.setattr(config, "SQLITE_DB", path)
     db.close_conn()
 
-    with pytest.raises(RuntimeError, match="newer than this checkout"):
+    with pytest.raises(db.MirrorSchemaTooNewError, match="newer than this checkout"):
         db.get_conn()
 
     inspected = sqlite3.connect(path)
@@ -485,18 +486,21 @@ def test_get_conn_creates_owner_only_files_before_schema_work(
 
 
 def test_v22_counts_a_chats_messages_without_reading_every_row(mirror):
-    plan = " ".join(
+    reads = [
         row["detail"]
         for row in mirror.execute(
             "EXPLAIN QUERY PLAN SELECT "
             + contacts._CHAT_MESSAGE_COUNT_SQL
             + " FROM chat_participants cp"
         )
-    )
+        if re.match(r"(SEARCH|SCAN) m\b", row["detail"])
+    ]
 
     # All rows are counted from an index; only tapback rows are visited.
-    assert "USING COVERING INDEX" in plan
-    assert "USING INDEX idx_msg_chat_tapback" in plan
+    # Newer SQLite versions answer the second read from the index alone too.
+    all_rows, tapbacks = reads
+    assert "USING COVERING INDEX" in all_rows
+    assert re.search(r"USING (COVERING )?INDEX idx_msg_chat_tapback\b", tapbacks)
 
 
 def test_v22_rerun_leaves_the_index_as_it_is(mirror):

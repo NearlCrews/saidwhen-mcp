@@ -13,6 +13,7 @@ separate from semantic search.
 - [What is sent](#what-is-sent)
 - [How an answer is checked](#how-an-answer-is-checked)
 - [What is written](#what-is-written)
+- [Writes that wait](#writes-that-wait)
 - [Repeated messages](#repeated-messages)
 - [Plan changes](#plan-changes)
 - [Backfilling event descriptions](#backfilling-event-descriptions)
@@ -32,8 +33,8 @@ rules for untrusted text are in
    which macOS includes. The first time a reminder is due to be written,
    macOS asks whether the program running the scanner (your terminal, or
    Python for the scheduled scan) may control Reminders. Approve it; until
-   then reminders stay queued and the run reports that it could not reach
-   Reminders.
+   then reminders [wait](#writes-that-wait) and each run reports that it
+   could not reach Reminders.
 3. Start with a bounded dry run and read what it would create:
 
    ```bash
@@ -50,11 +51,22 @@ scan local: message text is still sent to the model provider.
 ## What is sent
 
 Each request carries exactly one new incoming message as the trigger, plus
-nearby incoming and outgoing messages from the same chat as context. Besides
-message text it includes chat, contact, and sender labels, timestamps and the
-timezone, and the configured `IMSG_USER_NAME` and `IMSG_KIDS` context.
-Tapbacks and unsent messages are never a trigger and are left out of the
-context, of a backfill's messages, and of the conversation excerpt.
+messages from the same chat as context: up to five before the trigger and up
+to five after it, incoming and your own. A message is included only if
+
+- it was sent at most 15 minutes before the first, or after the last, message
+  in the trigger's own run of new messages; and
+- no gap of five minutes or more in the conversation separates it from them.
+
+Later messages are sent because they can change what the trigger means: your
+own "can't on Saturday, Sunday works" right after an invitation, for example.
+Only messages that were already synced when the scan runs can be included.
+
+Besides message text a request includes chat, contact, and sender labels,
+timestamps with their weekday and the timezone, and the configured
+`IMSG_USER_NAME` and `IMSG_KIDS` context. Tapbacks and unsent messages are
+never a trigger and are left out of the context, of a backfill's messages,
+and of the conversation excerpt.
 
 - **Provider.** Extraction calls OpenAI's Responses API directly with
   `OPENAI_API_KEY`; a configured `OPENROUTER_API_KEY` is ignored, and the
@@ -67,8 +79,10 @@ context, of a backfill's messages, and of the conversation excerpt.
   breakpoint, which disables the model's implicit prompt-cache write for
   message content.
 - **Repeated cost.** Dry runs and explicit `--lookback` scans do not advance
-  the scanner's watermarks, so repeating them resends the same context and
-  can incur additional provider charges.
+  the scanner's watermarks. A message whose answer a live run has stored is
+  not sent as a trigger again unless it is edited. Any other message is, so
+  repeating a dry run resends the same text and can incur additional provider
+  charges.
 - **One-time notice.** The first extraction on an install prints a notice to
   stderr that message text is sent to OpenAI and records the acknowledgement
   in `IMSG_DATA_DIR/.extraction_disclosure_acked` (the same mechanism
@@ -99,13 +113,14 @@ so inspect dry-run output before enabling writes.
 - An accepted item is stored under a key derived from its trigger message
   before any external write, so a retry cannot create a differently worded
   duplicate.
-- **Three strikes.** An answer that fails validation delivers nothing. A
-  trigger whose answer fails on three consecutive live runs without
-  `--lookback` is parked for review as `unextracted`, with nothing written
-  and no message text stored, so one message cannot block every later one.
-  The per-trigger count lives in `scanner_state.json` under
-  `unusable_response_counts`. Transport and provider failures never count,
-  and dry runs and `--lookback` scans never count or park.
+- **Three strikes.** An answer that cannot be used delivers nothing: one that
+  was cut off, refused, empty, malformed, or that fails validation. A trigger
+  that gets three such answers in a row, on live runs without `--lookback`,
+  is parked for review as `unextracted`, with nothing written and no message
+  text stored, so one message cannot block every later one. The per-trigger
+  count lives in `scanner_state.json` under `unusable_response_counts`.
+  Transport and provider failures neither add to the count nor reset it, and
+  dry runs and `--lookback` scans never count or park.
 
 ## What is written
 
@@ -140,6 +155,8 @@ and length-bounded first.
   sender can be told apart.
 - **Notes.** The untrusted-content notice, the details, a reference to the
   conversation, and the trigger's handle.
+- **Due time.** The time is read in `IMSG_TIMEZONE` and written in the Mac's
+  own timezone, which is the one Reminders uses.
 - **List.** The default list, or the list a title keyword selects
   (`IMSG_REMINDER_LIST_RULES`). A reminder for a list that does not exist is
   not written.
@@ -167,6 +184,26 @@ allowed) that mixes letters with digits, or pairs a word with a number of
 four or more digits, or ends in a mask such as `XXXX`. Times, doses, and
 dates are not codes.
 
+## Writes that wait
+
+Once an answer is stored, the scan moves on, even if an item in it could not
+be written: Calendar was unreachable, or Reminders has not been allowed yet.
+The run exits 1, and the item waits in the local ledger. Each later live run,
+with or without `--lookback`, first retries the waiting items, up to 20 per
+run and the longest untried first, without sending the message again. The
+usual checks apply each time: the message must be unchanged, and the item must
+not repeat another one. One item that keeps failing does not hold up the
+others or the scan. Dry runs never touch these items.
+
+A waiting item is never written long after the fact. It goes to
+`--review-actions` instead once
+
+- it has waited for more than 7 days (or there is no record of since when); or
+- its date has passed. An item for today is still written.
+
+A waiting plan change that would need a model call to pick its event also goes
+to review.
+
 ## Repeated messages
 
 A message that restates a plan the scanner already wrote from the same chat
@@ -183,9 +220,11 @@ messages.
   overlapping titles. The new item is recorded as `dismissed` with the reason
   `duplicate of …` and never written.
 - **Partial match.** The same title at another time, only one side timed or
-  dated, a merely similar title, or an earlier event marked cancelled. The
-  new item parks in `--review-actions` as `possible duplicate of …`, so a
-  separate item is never dropped silently.
+  dated, a merely similar title, or an earlier event marked cancelled. Titles
+  that each contain a word or number the other lacks ("Call Al" and "Call
+  Bo", "Pay invoice 41" and "Pay invoice 42") are at most a partial match,
+  however much else they share. The new item parks in `--review-actions` as
+  `possible duplicate of …`, so a separate item is never dropped silently.
 - **Never a match.** Items in different chats, on different days, or in
   different sinks are always written, and a stored item that cannot be
   compared is never a match.
@@ -214,6 +253,15 @@ scanner created for it instead of creating a sibling.
 - A cancellation prefixes the title with `[cancelled?] ` and never deletes.
 - A change whose target event was deleted in Calendar is dismissed without a
   PATCH.
+- What the message does not say stays as it is in Calendar now, including
+  changes you made there. A new day alone keeps the event's time and length,
+  or keeps an all-day event all-day with the same number of days. A new start
+  time alone keeps the length. If the clock change on the new day skips or
+  repeats that time, the change goes to review.
+- A message that names a plan ("the dentist appointment") changes only an
+  event whose title, weekday, or date matches. If the only event on record
+  does not, the change goes to review. A message that names none ("the plan",
+  "tonight") can still mean the only event there is.
 - Anything ambiguous parks in `--review-actions` with a reason. An ambiguous
   reschedule or relocation may first spend one bounded model call to pick
   among the candidate events; an ambiguous cancellation always parks without
@@ -225,13 +273,19 @@ With the setting off, detected changes park in `--review-actions`.
 
 `--backfill EVENT_ID` rewrites the description of one existing event in the
 configured Calendar with the sections described above, preserving line
-breaks. It finds the source through the event's private properties, an older
-scanner-tagged title (`[imsg from …]`), or the legacy `Event with …` format,
-and uses the event only when that source resolves to exactly one one-on-one
-chat.
+breaks. For an event in the local ledger it reads the exact message the event
+was made from, in a group chat too, and sends only that one as the trigger. It
+stops if that message was unsent or is no longer mirrored.
+
+For any other event it finds the source through the event's private
+properties, an older scanner-tagged title (`[imsg from …]`), or the legacy
+`Event with …` format, and uses the event only when that source resolves to
+exactly one one-on-one chat. It then searches that chat within 15 minutes of
+the event's creation.
 
 - The title is left unchanged, and there is no automatic bulk reformat:
   installing an update does not touch existing events.
+- An event that was deleted in Calendar is refused.
 - A dry run still needs Calendar authorization: it reads the event and calls
   the model, and suppresses only the PATCH.
 - A live backfill replaces the event's entire description. Review the dry-run
@@ -252,12 +306,20 @@ The scanner stops and waits for you, without retrying, when:
   settle it. It first asks Reminders whether the reminder exists: one that
   is found is recorded as written, and one that is confirmed absent is
   written (once more, after a reported failure). What reaches you is a
-  write that failed twice, or one Reminders could not answer about;
+  write that failed twice, one Reminders could not answer about, or one
+  that cannot be told from another reminder made from the same message;
+- an item [waited too long](#writes-that-wait), or its date passed first. The
+  reason says whether it was never written or may have been;
+- a stored item can no longer be read, for example after a limit was lowered;
 - a message was edited after it already produced, or may have produced, an
   external write (a retracted message only invalidates a snapshot that was
   never attempted);
 - a plan change or a possible duplicate was parked, as described above;
-- a message's model answer failed validation three times (`unextracted`).
+- the model gave no usable answer for a message three times (`unextracted`).
+
+The list also shows writes that were started and not confirmed yet, with the
+reason `write not confirmed yet; retried by live runs`. You can leave those
+alone. Resolve one only if its retries can never succeed.
 
 Check Calendar or Reminders yourself, then list and resolve the items with
 the review commands in

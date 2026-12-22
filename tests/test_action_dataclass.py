@@ -139,6 +139,23 @@ def test_time_slot_resolves_to_concrete_times():
     assert a.time_slot == "night"
 
 
+def test_end_time_beside_a_slot_is_kept():
+    """ "Friday evening until 10": the slot is the start the end time needs."""
+    a = Action.from_json(
+        _payload(type="calendar_event", date="2026-08-07", time_slot="evening", end_time="22:00")
+    )
+    assert a is not None
+    assert a.time == config.ACTION_TIME_SLOTS["evening"]
+    assert a.end_time == "22:00"
+
+
+def test_end_time_without_any_start_is_rejected():
+    assert (
+        Action.from_json(_payload(type="calendar_event", date="2026-08-07", end_time="22:00"))
+        is None
+    )
+
+
 def test_explicit_time_beats_slot():
     a = Action.from_json(
         _payload(type="calendar_event", date="2026-08-07", time="13:15", time_slot="night")

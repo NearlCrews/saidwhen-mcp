@@ -1,3 +1,5 @@
+import pytest
+
 from saidwhen import mcp_server
 
 
@@ -32,3 +34,23 @@ def test_validate_query_empty():
 
 def test_validate_query_ok():
     assert mcp_server._validate_query("restaurant") is None
+
+
+def test_nul_in_any_text_argument_is_an_invalid_argument(monkeypatch):
+    monkeypatch.setattr(
+        mcp_server.db, "get_conn", lambda: pytest.fail("backend must not receive a NUL")
+    )
+    nul = "din\x00ner"
+    for call in (
+        lambda: mcp_server.tool_search_messages(nul),
+        lambda: mcp_server.tool_search_messages("dinner", contact=nul),
+        lambda: mcp_server.tool_search_messages("dinner", after=nul),
+        lambda: mcp_server.tool_get_conversation(nul),
+        lambda: mcp_server.tool_get_conversation("Sam Example", cursor=nul),
+        lambda: mcp_server.tool_resolve_contact(nul),
+        lambda: mcp_server.tool_conversation_stats(nul),
+        lambda: mcp_server.tool_list_contacts(nul),
+    ):
+        error = call()["error"]
+        assert error["code"] == "invalid_argument"
+        assert "NUL" in error["message"]

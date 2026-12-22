@@ -2,13 +2,41 @@
 set -euo pipefail
 umask 077
 
-PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+# An exported CDPATH would make cd print the directory it finds.
+PROJECT_DIR="$(CDPATH='' cd -- "$(dirname "$0")/.." && pwd)"
 # shellcheck source=scripts/private-log.sh
 . "$PROJECT_DIR/scripts/private-log.sh"
 
 usage() {
     echo "Usage: $0 {install|status|uninstall} [sync|actions]" >&2
     exit 2
+}
+
+# bootout returns before a running job has exited, and launchd refuses to load
+# the new job while the old one is still listed. Wait for it to leave, then try
+# a few times: at most 14 pauses of one second. Tests set the pause to zero.
+RETRY_SECONDS="${IMSG_SCHEDULER_RETRY_SECONDS:-1}"
+
+wait_until_unloaded() {
+    checks=0
+    while [ "$checks" -lt 10 ] && launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; do
+        sleep "$RETRY_SECONDS" || true
+        checks=$((checks + 1))
+    done
+}
+
+load_agent() {
+    attempts=1
+    until load_error=$(launchctl bootstrap "$DOMAIN" "$TARGET" 2>&1); do
+        if [ "$attempts" -ge 5 ]; then
+            echo "launchd did not load $LABEL after $attempts attempts: $load_error" >&2
+            echo "Its plist is installed, so it loads at your next login. To load it now," >&2
+            echo "run ./setup.sh $INSTALL_OPTION again in a minute." >&2
+            return 1
+        fi
+        sleep "$RETRY_SECONDS" || true
+        attempts=$((attempts + 1))
+    done
 }
 
 KIND="${2:-sync}"
@@ -18,12 +46,14 @@ case "$KIND" in
         RUNNER="$PROJECT_DIR/scripts/saidwhen-sync-runner.sh"
         LOG_NAME="saidwhen-sync.log"
         INSTALL_NOTE="15-minute sync, daily-due contact refresh"
+        INSTALL_OPTION="--install-scheduler"
         ;;
     actions)
         LABEL="local.saidwhen-actions"
         RUNNER="$PROJECT_DIR/scripts/saidwhen-actions-runner.sh"
         LOG_NAME="saidwhen-actions.log"
         INSTALL_NOTE="hourly live action extraction; inert unless IMSG_ACTIONS_ENABLED=1"
+        INSTALL_OPTION="--install-action-scheduler"
         ;;
     *)
         usage
@@ -104,7 +134,8 @@ case "${1:-status}" in
         mv "$target_tmp" "$TARGET"
         trap - EXIT
         launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
-        launchctl bootstrap "$DOMAIN" "$TARGET"
+        wait_until_unloaded
+        load_agent
         echo "Installed $LABEL ($INSTALL_NOTE)."
         echo "Verify the background run (terminal Full Disk Access does not prove"
         echo "LaunchAgent access):"

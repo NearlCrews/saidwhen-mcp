@@ -18,7 +18,10 @@ sys.path[:0] = [str(ROOT / "src"), str(ROOT)]
 
 # This code runs before pytest imports test modules. Force collection itself
 # away from developer secrets and live integrations; per-test fixtures below
-# then replace paths with each test's own temporary directory.
+# then replace paths with each test's own temporary directory. Any other setting
+# a developer exported is dropped, so every test starts from the defaults.
+for _name in [name for name in os.environ if name.startswith("IMSG_")]:
+    del os.environ[_name]
 os.environ.update(
     {
         "IMSG_SKIP_DOTENV": "1",

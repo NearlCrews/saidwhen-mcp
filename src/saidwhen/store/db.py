@@ -215,7 +215,7 @@ def get_conn(db_path: Path | None = None) -> sqlite3.Connection:
         # any schema-ensuring DDL can mutate it.
         current_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
         if current_version > _LATEST_SCHEMA_VERSION:
-            raise RuntimeError(_SCHEMA_TOO_NEW)
+            raise MirrorSchemaTooNewError
         # WAL = concurrent readers + a single writer; busy_timeout is generous
         # because Messages.app can hold write locks on chat.db during sync.
         conn.execute("PRAGMA journal_mode=WAL")
@@ -1167,6 +1167,77 @@ def _migrate_v23_queue_four_participant_chats(conn: sqlite3.Connection) -> None:
     )
 
 
+def _v24_repaired_reaction(
+    text: str,
+    sender_handle: str | None,
+    *,
+    is_from_me: bool,
+    parent_unsent: bool,
+) -> str:
+    """Return a stored reaction with the right owner name and no unsent quote.
+
+    Text that is not in the form sync renders, "NAME reacted (KIND) to: 'QUOTE'"
+    or the same with "removed reaction", is returned unchanged.
+    """
+    sender = next(
+        (
+            name
+            for name in (sender_handle, "Me", "Someone")
+            if name and text.startswith((f"{name} reacted (", f"{name} removed reaction ("))
+        ),
+        None,
+    )
+    if sender is None:
+        return text
+    if is_from_me and sender == sender_handle:
+        text = "Me" + text[len(sender) :]
+    if parent_unsent:
+        head, separator, _quote = text.partition(") to: ")
+        text = f"{head})" if separator else text
+    return text
+
+
+def _migrate_v24_repair_reaction_text(conn: sqlite3.Connection) -> None:
+    """Correct the sender and drop unsent text in stored reactions.
+
+    In a direct chat Messages stores the other person's handle on the owner's
+    own reactions, and sync named that person as the one who reacted. A
+    reaction also quotes its parent, and the quote stayed when the parent was
+    unsent. Reactions whose parent the mirror does not hold keep their quote.
+    FTS follows through the update triggers, changed chats are queued for a
+    chunk rebuild, and a rerun finds nothing to change.
+    """
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
+    if not {"guid", "text", "chat_id", "sender_handle", "is_from_me", "date_retracted"} <= columns:
+        return
+    unsent_guids = {
+        row[0]
+        for row in conn.execute(
+            "SELECT guid FROM messages WHERE date_retracted>0 AND guid IS NOT NULL"
+        )
+    }
+    updates: list[tuple[str, int]] = []
+    chat_ids: set[int] = set()
+    for rowid, chat_id, text, sender_handle, is_from_me, parent in conn.execute(
+        "SELECT rowid,chat_id,text,sender_handle,is_from_me,associated_message_guid "
+        f"FROM messages WHERE {_V22_TAPBACK_INDEX_WHERE} "
+        "AND typeof(text)='text' AND typeof(associated_message_guid)='text'"
+    ):
+        # Apple may prefix the parent's GUID with a part number: "p:0/GUID".
+        repaired = _v24_repaired_reaction(
+            text,
+            sender_handle,
+            is_from_me=bool(is_from_me),
+            parent_unsent=parent.rpartition("/")[2] in unsent_guids,
+        )
+        if repaired != text:
+            updates.append((repaired, rowid))
+            if chat_id is not None:
+                chat_ids.add(chat_id)
+    conn.executemany("UPDATE messages SET text=? WHERE rowid=?", updates)
+    _queue_schema_upgrade_chats(conn, chat_ids)
+
+
 _MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "extended message columns", _migrate_v1_extended_message_columns),
     (2, "FTS5 diacritic-folding tokenizer", _migrate_v2_fts_tokenizer),
@@ -1191,11 +1262,18 @@ _MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (21, "strip quoted transfer GUIDs from bodies", _migrate_v21_strip_quoted_transfer_guids),
     (22, "tapback count index", _migrate_v22_tapback_count_index),
     (23, "queue four-participant chats", _migrate_v23_queue_four_participant_chats),
+    (24, "repair reaction senders and unsent quotes", _migrate_v24_repair_reaction_text),
 ]
 
 
 _LATEST_SCHEMA_VERSION = _MIGRATIONS[-1][0]
-_SCHEMA_TOO_NEW = "mirror schema is newer than this checkout; upgrade the application"
+
+
+class MirrorSchemaTooNewError(RuntimeError):
+    """A newer version of the application already migrated this mirror."""
+
+    def __init__(self) -> None:
+        super().__init__("mirror schema is newer than this checkout; upgrade the application")
 
 
 def _run_migrations(conn: sqlite3.Connection) -> None:
@@ -1206,7 +1284,7 @@ def _run_migrations(conn: sqlite3.Connection) -> None:
     # pending, then fail with "database is locked" after the busy timeout.
     current = int(conn.execute("PRAGMA user_version").fetchone()[0])
     if current > latest:
-        raise RuntimeError(_SCHEMA_TOO_NEW)
+        raise MirrorSchemaTooNewError
     if current >= latest:
         return
     while True:
@@ -1216,7 +1294,7 @@ def _run_migrations(conn: sqlite3.Connection) -> None:
         current = conn.execute("PRAGMA user_version").fetchone()[0]
         if current > latest:
             conn.rollback()
-            raise RuntimeError(_SCHEMA_TOO_NEW)
+            raise MirrorSchemaTooNewError
         pending = next(
             ((version, label, fn) for version, label, fn in _MIGRATIONS if version > current),
             None,
@@ -1244,48 +1322,38 @@ def queue_chunk_rebuilds(
     chat_ids: Collection[int],
     *,
     reason: str,
-    deleted_from: Mapping[int, float] | None = None,
 ) -> None:
     """Queue chat rebuilds in the caller's current SQLite transaction.
 
-    ``deleted_from`` maps a chat to the earliest time a message was deleted
-    from it or moved out of it. Merged entries keep the earliest floor so a
-    later rename cannot hide a removal.
+    A chat that is already queued keeps its deletion time; see
+    :func:`chunk_rebuild_deletion_floors`.
     """
     if not _re.fullmatch(r"[a-z][a-z0-9_]{0,63}", reason):
         raise ValueError("chunk rebuild reason must be a bounded internal identifier")
     normalized = _positive_chat_ids(chat_ids)
     if not normalized:
         return
-    floors = deleted_from or {}
     queued_unix = _time.time()
     conn.executemany(
         """
-        INSERT INTO chunk_rebuild_queue(chat_id,reason,queued_unix,deleted_from_unix)
-        VALUES(?,?,?,?)
+        INSERT INTO chunk_rebuild_queue(chat_id,reason,queued_unix)
+        VALUES(?,?,?)
         ON CONFLICT(chat_id) DO UPDATE SET
             reason=excluded.reason,
-            queued_unix=MIN(chunk_rebuild_queue.queued_unix,excluded.queued_unix),
-            deleted_from_unix=COALESCE(
-                MIN(chunk_rebuild_queue.deleted_from_unix,excluded.deleted_from_unix),
-                chunk_rebuild_queue.deleted_from_unix,
-                excluded.deleted_from_unix
-            )
+            queued_unix=MIN(chunk_rebuild_queue.queued_unix,excluded.queued_unix)
         """,
-        (
-            (
-                chat_id,
-                reason,
-                queued_unix,
-                None if floors.get(chat_id) is None else float(floors[chat_id]),
-            )
-            for chat_id in normalized
-        ),
+        ((chat_id, reason, queued_unix) for chat_id in normalized),
     )
 
 
 def chunk_rebuild_deletion_floors(conn: sqlite3.Connection) -> dict[int, float]:
-    """Return queued chats whose rebuild must also replace chunks from a deletion."""
+    """Return the deletion time an older version queued for each chat.
+
+    Nothing writes one now: a removed message's chunk is deleted together
+    with the message. Older versions left that chunk to the rebuild, so an
+    entry one of them left behind still names a time whose chunk may hold
+    deleted text.
+    """
     return {
         int(row["chat_id"]): float(row["deleted_from_unix"])
         for row in conn.execute(
@@ -1686,6 +1754,25 @@ def chats_with_handles(
             batch,
         ).fetchall()
         chat_ids.update(int(row[0]) for row in rows)
+    return sorted(chat_ids)
+
+
+def chats_showing_handles(conn: sqlite3.Connection, handles: Collection[str]) -> list[int]:
+    """Return every chat whose chunks print the name of one of ``handles``.
+
+    A chunk names its senders as well as the participants, and someone who
+    left a group is still a sender there but no longer a participant.
+    """
+    chat_ids = set(chats_with_handles(conn, sorted(handles)))
+    for batch in batched(sorted(handles)):
+        chat_ids.update(
+            int(row[0])
+            for row in conn.execute(
+                "SELECT DISTINCT chat_id FROM messages "
+                f"WHERE chat_id IS NOT NULL AND sender_handle IN ({_sql_placeholders(batch)})",
+                batch,
+            )
+        )
     return sorted(chat_ids)
 
 
@@ -3191,7 +3278,7 @@ def refresh_contact_names(
             return 0
         queue_chunk_rebuilds(
             conn,
-            chats_with_handles(conn, sorted(observed_changed_addresses)),
+            chats_showing_handles(conn, observed_changed_addresses),
             reason="contact_rename",
         )
         status = {

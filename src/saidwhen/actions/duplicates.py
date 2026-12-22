@@ -45,6 +45,14 @@ _SECONDS_PER_DAY = 86_400.0
 _TITLE_STOPWORDS = frozenset(
     {"the", "and", "for", "with", "our", "your", "that", "this", "from", "about"}
 )
+# Short words that say nothing about which item a title names. Any other short
+# token does: a name ("Al"), a number, a size.
+_SHORT_FUNCTION_WORDS = frozenset(
+    {
+        *("a", "an", "as", "at", "be", "by", "do", "go", "if", "in", "is", "it", "me", "my"),
+        *("of", "on", "or", "s", "so", "t", "to", "up", "us", "we"),
+    }
+)
 _TITLE_TOKEN_RE = re.compile(r"[^\W_]+")
 
 _Sink = Literal["calendar_event", "reminder"]
@@ -86,6 +94,20 @@ def _title_tokens(title: str) -> frozenset[str]:
         for token in _TITLE_TOKEN_RE.findall(title.casefold())
         if len(token) > 2 and token not in _TITLE_STOPWORDS
     )
+
+
+def _each_names_something_else(left: str, right: str) -> bool:
+    """Whether each title has a content word, however short, that the other lacks.
+
+    "Call Al" and "Call Bo", or "Pay invoice 41" and "Pay invoice 42", share
+    every long word and are still two items. A title that only adds words to
+    the other is the usual shape of a repeat.
+    """
+    ignored = _TITLE_STOPWORDS | _SHORT_FUNCTION_WORDS
+    left_words, right_words = (
+        set(_TITLE_TOKEN_RE.findall(title.casefold())) - ignored for title in (left, right)
+    )
+    return bool(left_words - right_words) and bool(right_words - left_words)
 
 
 def _title_similarity(left: str, right: str) -> float:
@@ -311,12 +333,20 @@ def _verdict(
     prior: _PriorAction,
     relation: _Schedule,
     similarity: float,
+    *,
+    distinct_words: bool,
 ) -> tuple[Literal["duplicate", "review"], str] | None:
-    """Apply the decision table to one comparable prior."""
+    """Apply the decision table to one comparable prior.
+
+    ``distinct_words`` (:func:`_each_names_something_else`) rules out a silent
+    skip: a person decides whether the two are one item.
+    """
     if relation == "same":
         if similarity >= _DUPLICATE_SIMILARITY:
             if _marked_cancelled(conn, prior):
                 return "review", "matches an event marked cancelled"
+            if distinct_words:
+                return "review", "similar title, same schedule"
             return "duplicate", ""
         if similarity >= _REVIEW_SIMILARITY:
             return "review", "similar title, same schedule"
@@ -370,8 +400,15 @@ def find_restatement(
         relation = _schedule_relation(prior, candidate)
         if relation == "unrelated":
             continue
-        similarity = _title_similarity(_comparable_title(candidate), _comparable_title(prior))
-        verdict = _verdict(conn, prior, relation, similarity)
+        titles = _comparable_title(candidate), _comparable_title(prior)
+        similarity = _title_similarity(*titles)
+        verdict = _verdict(
+            conn,
+            prior,
+            relation,
+            similarity,
+            distinct_words=_each_names_something_else(*titles),
+        )
         if verdict is None:
             continue
         kind, detail = verdict

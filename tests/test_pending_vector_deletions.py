@@ -208,6 +208,56 @@ def test_purge_drains_queued_vectors_before_reopening_semantic_reads(
     assert sync._read_semantic_health(mirror)["status"] == "ready"
 
 
+@pytest.mark.parametrize("failing_step", ["sqlite", "delete", "optimize"])
+def test_rerun_finishes_a_purge_that_failed_after_its_commit(
+    mirror, dormant_store, monkeypatch, failing_step
+):
+    table = FakeLanceTable(dormant_store)
+    monkeypatch.setattr(sync, "get_lance_table", lambda: table)
+    starts = [row[0] for row in mirror.execute("SELECT start_date_unix FROM chunks ORDER BY 1")]
+    cutoff = starts[2] + 1
+
+    def fail(*_args, **_kwargs):
+        raise RuntimeError("synthetic failure")
+
+    with monkeypatch.context() as failing:
+        if failing_step == "sqlite":
+            failing.setattr(sync, "_compact_sqlite_after_purge", fail)
+        else:
+            failing.setattr(table, failing_step, fail)
+        with pytest.raises(RuntimeError):
+            sync.purge_before(cutoff)
+    assert _search_blocked(mirror)
+
+    assert sync.purge_before(cutoff)[:2] == (0, 0)
+
+    live = {row[0] for row in mirror.execute("SELECT chunk_id FROM chunks")}
+    assert len(live) == 2
+    assert set(table.vectors) <= live
+    # Deleted rows stay readable in older table versions until compaction.
+    assert table.optimize_calls == [
+        {"cleanup_older_than": sync.timedelta(0), "delete_unverified": True}
+    ]
+    assert pending_vector_deletions(mirror) == []
+    assert sync._read_semantic_health(mirror)["status"] == "ready"
+
+
+def test_purge_leaves_a_gate_closed_by_another_operation_closed(mirror, dormant_store, monkeypatch):
+    table = FakeLanceTable([*dormant_store, "1_9_gone"])
+    monkeypatch.setattr(sync, "get_lance_table", lambda: table)
+    db.queue_vector_deletions(mirror, ["1_9_gone"])
+    sync._set_semantic_index_health(mirror, "blocked", "sync_recovery", error="OSError")
+    mirror.commit()
+
+    # Nothing is old enough to purge.
+    assert sync.purge_before(1.0) == (0, 0, 1)
+
+    assert set(table.vectors) == set(dormant_store)
+    assert len(table.optimize_calls) == 1
+    assert sync._read_semantic_health(mirror)["operation"] == "sync_recovery"
+    assert _search_blocked(mirror)
+
+
 def test_local_only_install_queues_nothing(mirror, chat_db, monkeypatch):
     monkeypatch.setitem(sys.modules, "lancedb", None)
     add_messages(chat_db, [1, 2])

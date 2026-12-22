@@ -11,7 +11,7 @@ import pytest
 
 from saidwhen import search
 from saidwhen.store import contacts, db
-from tests._helpers import insert_chunk, mirror_message
+from tests._helpers import insert_chunk, mirror_message, seed_one_contact_chat
 
 
 def _ready_semantic_state(mirror) -> None:
@@ -70,7 +70,6 @@ def test_contact_name_lookup_bounds_corrupt_display_value(mirror):
         ("alice@example.com", "x" * 10_000),
     )
 
-    assert len(db.get_contact_names(mirror, ["alice@example.com"])["alice@example.com"]) == 512
     assert len(db.get_contact_names(mirror, ["alice@example.com"])["alice@example.com"]) == 512
 
 
@@ -219,6 +218,27 @@ def test_search_rejects_unsafe_or_oversized_query_before_database(monkeypatch, q
         lambda: (_ for _ in ()).throw(AssertionError("database opened")),
     )
     assert "error" in search.search_messages(query)[0]
+
+
+@pytest.mark.parametrize(
+    ("arguments", "message"),
+    [
+        (["caf\udce9"], "Search query must be valid UTF-8 text"),
+        (["dinner", "--contact", "Ren\udce9"], "contact must be valid UTF-8 text"),
+        (["--conversation", "Ren\udce9"], "contact must be valid UTF-8 text"),
+    ],
+)
+def test_undecodable_cli_text_is_refused_by_name(monkeypatch, capsys, arguments, message):
+    """An undecodable argument byte reaches Python as a lone surrogate."""
+    monkeypatch.setattr(
+        search.db,
+        "get_conn",
+        lambda: (_ for _ in ()).throw(AssertionError("database opened")),
+    )
+    monkeypatch.setattr(search.sys, "argv", ["saidwhen-search", *arguments])
+
+    assert search._entrypoint() == 1
+    assert capsys.readouterr().err == f"Error: {message}\n"
 
 
 def test_search_bounds_limit_and_offset(monkeypatch):
@@ -478,6 +498,113 @@ def test_semantic_backend_error_does_not_disclose_exception(mirror, monkeypatch,
     assert secret not in json.dumps(result)
     assert secret not in stderr
     assert "RuntimeError" in stderr
+
+
+def _semantic_search_reaching_formatting(monkeypatch, failure: Exception) -> None:
+    """Make semantic search send its query, then fail while reading the mirror."""
+    monkeypatch.setattr(search.config, "ENABLE_SEMANTIC_INDEX", True)
+    monkeypatch.setattr(search, "_get_lance_table", object)
+    monkeypatch.setattr(search, "_retrieve_lance_results", lambda *_args: [])
+
+    def fail(*_args, **_kwargs):
+        raise failure
+
+    monkeypatch.setattr(search, "_format_lance_results", fail)
+
+
+def test_mirror_failure_after_the_query_was_sent_is_disclosed(mirror, monkeypatch, capsys):
+    secret = "/Users/private/imessages.db"
+    _semantic_search_reaching_formatting(monkeypatch, sqlite3.DatabaseError(secret))
+
+    results = search.search_messages("dinner", mode="semantic")
+
+    assert results[0]["code"] == "semantic_unavailable"
+    assert results.external_api_used is True
+    captured = capsys.readouterr()
+    assert "DatabaseError" in captured.err
+    assert secret not in json.dumps(results) + captured.err
+
+
+def test_mirror_failure_after_the_query_was_sent_still_falls_back(mirror, monkeypatch):
+    seed_one_contact_chat(mirror, ["dinner plans"])
+    monkeypatch.setattr(search.config, "DEFAULT_SEARCH_MODE", "semantic")
+    _semantic_search_reaching_formatting(monkeypatch, sqlite3.OperationalError("locked"))
+
+    results = search.search_messages("dinner")
+
+    assert [row["text"] for row in results] == ["dinner plans"]
+    assert results.fell_back is True
+    assert results.external_api_used is True
+
+
+def test_failed_local_fallback_discloses_the_query_already_sent(mirror, monkeypatch):
+    monkeypatch.setattr(search.config, "DEFAULT_SEARCH_MODE", "semantic")
+    _semantic_search_reaching_formatting(monkeypatch, sqlite3.OperationalError("locked"))
+
+    def corrupt(*_args, **_kwargs):
+        raise sqlite3.DatabaseError("database disk image is malformed")
+
+    monkeypatch.setattr(search, "_search_sqlite_fts", corrupt)
+
+    results = search.search_messages("dinner")
+
+    assert results == [{"error": "Local FTS search failed"}]
+    assert results.external_api_used is True
+
+
+def _tapback(rowid: int, text: str, **extra) -> dict:
+    return mirror_message(
+        rowid,
+        text,
+        associated_message_guid="p:0/guid-1",
+        associated_message_type=2000,
+        **extra,
+    )
+
+
+def test_local_search_lists_reactions_after_the_messages_they_quote(mirror):
+    seed_one_contact_chat(mirror, ["see you at the marina at noon, by the second pier"])
+    db.upsert_messages(
+        mirror,
+        [
+            # Shorter and newer than the message, so both rank and date favour them.
+            *(_tapback(rowid, 'Loved "marina"') for rowid in range(2, 6)),
+            mirror_message(6, "the marina was lovely, thank you for the whole long day"),
+        ],
+    )
+    mirror.commit()
+
+    results = search.search_messages("marina", mode="local")
+
+    assert {row["message_id"] for row in results[:2]} == {1, 6}
+    assert [row["is_reaction"] for row in results] == [False, False, True, True, True, True]
+    paged = [
+        row["message_id"]
+        for offset in range(6)
+        for row in search.search_messages("marina", limit=1, offset=offset, mode="local")
+    ]
+    assert paged == [row["message_id"] for row in results]
+
+
+def test_local_search_keeps_a_reaction_quoting_a_message_no_longer_archived(mirror):
+    seed_one_contact_chat(mirror, ["unrelated"])
+    db.upsert_messages(mirror, [_tapback(2, 'Loved "the gate code is on the fridge"')])
+    mirror.commit()
+
+    results = search.search_messages("gate code", mode="local")
+
+    assert [(row["message_id"], row["is_reaction"]) for row in results] == [(2, True)]
+
+
+def test_associated_row_without_a_type_is_ranked_as_a_message(mirror):
+    seed_one_contact_chat(mirror, ["marina at noon"])
+    untyped = mirror_message(2, "marina", associated_message_guid="p:0/guid-1")
+    db.upsert_messages(mirror, [untyped])
+    mirror.commit()
+
+    results = search.search_messages("marina", mode="local")
+
+    assert [(row["message_id"], row["is_reaction"]) for row in results] == [(2, False), (1, False)]
 
 
 def test_semantic_contact_filter_is_applied_inside_lance(mirror, monkeypatch):
@@ -966,7 +1093,7 @@ def test_cli_returns_failure_for_structured_search_error(monkeypatch, capsys):
     monkeypatch.setattr(
         search,
         "search_messages",
-        lambda **_kwargs: [{"error": "backend unavailable"}],
+        lambda **_kwargs: search.SearchResults([{"error": "backend unavailable"}]),
     )
 
     assert search.main() == 1
@@ -975,7 +1102,7 @@ def test_cli_returns_failure_for_structured_search_error(monkeypatch, capsys):
 
 def test_cli_returns_success_for_empty_valid_search(monkeypatch, capsys):
     monkeypatch.setattr(search.sys, "argv", ["saidwhen-search", "hello"])
-    monkeypatch.setattr(search, "search_messages", lambda **_kwargs: [])
+    monkeypatch.setattr(search, "search_messages", lambda **_kwargs: search.SearchResults())
 
     assert search.main() == 0
     assert "No results found." in capsys.readouterr().out
@@ -995,7 +1122,7 @@ def test_cli_limit_is_clamped_to_the_documented_range(monkeypatch, argv, target,
 
     def record(*_args, limit, **_kwargs):
         limits.append(limit)
-        return {"results": []} if target == "list_contacts_page" else []
+        return {"results": []} if target == "list_contacts_page" else search.SearchResults()
 
     monkeypatch.setattr(search, target, record)
     monkeypatch.setattr(search.sys, "argv", ["saidwhen-search", *argv, "--limit", requested])
@@ -1057,7 +1184,12 @@ def test_cli_boundary_hides_the_error_and_closes_its_connections(monkeypatch, ca
 
 
 @pytest.mark.parametrize(
-    ("outcome", "status"), [(KeyboardInterrupt(), 130), ([], 0), ([{"error": "bad"}], 1)]
+    ("outcome", "status"),
+    [
+        (KeyboardInterrupt(), 130),
+        (search.SearchResults(), 0),
+        (search.SearchResults([{"error": "bad"}]), 1),
+    ],
 )
 def test_cli_boundary_always_closes_its_connections(monkeypatch, capsys, outcome, status):
     closed = []
@@ -1108,6 +1240,38 @@ def test_cli_printers_strip_terminal_and_bidi_controls(monkeypatch, capsys):
     assert "\x07" not in output
     assert "\u202e" not in output
     assert "Alice" in output
+
+
+def test_cli_conversation_names_who_sent_each_message(mirror, monkeypatch, capsys):
+    monkeypatch.setattr(search.config, "SHOW_MESSAGE_CONTENT", True)
+    seed_one_contact_chat(mirror, ["are you coming?"])
+    db.upsert_messages(mirror, [mirror_message(2, "yes, leaving now", is_from_me=1)])
+    mirror.commit()
+    monkeypatch.setattr(search.sys, "argv", ["saidwhen-search", "--conversation", "Sam Example"])
+
+    assert search.main() == 0
+
+    lines = [line for line in capsys.readouterr().out.splitlines() if line]
+    assert "Sam Example" in lines[0]
+    assert lines[1] == "are you coming?"
+    assert "Me" in lines[2]
+    assert lines[3] == "yes, leaving now"
+
+
+@pytest.mark.parametrize("texts", [["dinner plans"], []])
+def test_cli_says_when_local_results_replace_the_configured_mode(
+    mirror, monkeypatch, capsys, texts
+):
+    seed_one_contact_chat(mirror, texts)
+    monkeypatch.setattr(search.config, "DEFAULT_SEARCH_MODE", "semantic")
+    monkeypatch.setattr(search.sys, "argv", ["saidwhen-search", "dinner"])
+
+    assert search.main() == 0
+    assert "semantic search is unavailable; showing local results" in capsys.readouterr().err
+
+    monkeypatch.setattr(search.sys, "argv", ["saidwhen-search", "dinner", "--mode", "local"])
+    assert search.main() == 0
+    assert "unavailable" not in capsys.readouterr().err
 
 
 def test_cli_returns_failure_for_conversation_error(monkeypatch, capsys):

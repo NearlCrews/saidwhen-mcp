@@ -461,6 +461,52 @@ def test_title_similarity(left, right, minimum, maximum):
     assert minimum <= action_duplicates._title_similarity(left, right) <= maximum
 
 
+@pytest.mark.parametrize(
+    ("first_title", "second_title"),
+    [
+        ("Call Al", "Call Bo"),
+        ("Pay invoice 41", "Pay invoice 42"),
+        ("Pay Q3 taxes", "Pay Q4 taxes"),
+        ("Buy size 10 shoes", "Buy size 12 shoes"),
+        ("Pick up Casey from soccer practice", "Pick up Robin from soccer practice"),
+    ],
+)
+def test_titles_that_each_name_something_else_are_reviewed_not_dropped(
+    mirror, writes, first_title, second_title
+):
+    _insert_msg(mirror, 1)
+    _insert_msg(mirror, 2, date_unix=_TS + 60)
+    first, second = _reminder(1, title=first_title), _reminder(2, title=second_title)
+
+    action_scanner._deliver_actions([first, second], dry_run=False)
+
+    assert [title for title, _dry_run in writes] == [first_title]
+    row = _row(mirror, second)
+    assert row["status"] == "needs_review"
+    assert row["review_reason"].endswith("similar title, same schedule")
+
+
+@pytest.mark.parametrize(
+    ("first_title", "second_title"),
+    [
+        ("Pay invoice 41", "Pay invoice 41"),
+        ("Call Al", "call  al"),
+        ("Dinner at Example Cafe", "Dinner in the Example Cafe"),
+        ("Return the library books", "Return library books to Al"),
+    ],
+    ids=["identical", "case-and-spacing", "function-words", "one-side-adds"],
+)
+def test_a_repeat_is_still_skipped(mirror, writes, first_title, second_title):
+    _insert_msg(mirror, 1)
+    _insert_msg(mirror, 2, date_unix=_TS + 60)
+    first, second = _reminder(1, title=first_title), _reminder(2, title=second_title)
+
+    action_scanner._deliver_actions([first, second], dry_run=False)
+
+    assert len(writes) == 1
+    assert _row(mirror, second)["status"] == "dismissed"
+
+
 @pytest.mark.parametrize("value", ["25:00", "12:75", "noon", 1400])
 def test_malformed_time_is_rejected_not_guessed(value):
     with pytest.raises(ValueError, match="time"):

@@ -2,16 +2,37 @@
 
 import json
 import os
+import subprocess
+import sys
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 
 from saidwhen import config
+from tests._helpers import ROOT
 
 
 def test_pytest_collection_disables_real_dotenv_loading() -> None:
     assert config._skip_dotenv is True
+
+
+def test_collection_drops_settings_exported_by_the_developer() -> None:
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import os, tests.conftest; print(os.environ.get('IMSG_ACTION_TIME_SLOTS'))",
+        ],
+        cwd=ROOT,
+        env={**os.environ, "IMSG_ACTION_TIME_SLOTS": "night=20:00"},
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+
+    assert result.stdout.strip() == "None"
 
 
 def test_private_dotenv_uses_bounded_descriptor_and_preserves_process_env(
@@ -75,6 +96,13 @@ def test_truncate_utf8_honors_byte_budget_and_marker() -> None:
 
     assert result.endswith("[cut]")
     assert len(result.encode("utf-8")) <= 25
+
+
+@pytest.mark.parametrize("max_bytes", [100, 6], ids=["fits", "cut"])
+def test_truncate_utf8_replaces_lone_surrogates(max_bytes: int) -> None:
+    result = config.truncate_utf8("ab\udcffcdefgh", max_bytes)
+
+    assert result == "ab?cdefgh"[:max_bytes]
 
 
 def test_read_private_json_hardens_and_reads_regular_file(tmp_path: Path) -> None:
@@ -176,6 +204,73 @@ def test_private_dotenv_with_nul_byte_is_refused_whole(
     warning = capsys.readouterr().err
     assert "NUL byte" in warning
     assert "hidden" not in warning
+
+
+def test_private_dotenv_skips_a_name_the_environment_cannot_hold(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Registered so the value the load sets is removed after the test.
+    monkeypatch.setenv("PRIVATE_DOTENV_AFTER", "registered")
+    monkeypatch.delenv("PRIVATE_DOTENV_AFTER")
+    path = tmp_path / ".env"
+    path.write_text("'HIDDEN=NAME'=hidden-value\nPRIVATE_DOTENV_AFTER=2\n", encoding="utf-8")
+    path.chmod(0o600)
+
+    config._load_private_dotenv(path)
+
+    assert os.environ["PRIVATE_DOTENV_AFTER"] == "2"
+    warning = capsys.readouterr().err
+    assert "invalid setting name" in warning
+    assert "hidden" not in warning.casefold()
+
+
+@pytest.mark.parametrize("name", ["IMSG_DATA_DIR", "IMSG_CHAT_DB", "IMSG_LOG_DIR"])
+def test_path_setting_with_an_unknown_home_stops_without_its_value(name: str) -> None:
+    """A fallback would silently read or build a different archive."""
+    result = subprocess.run(
+        [sys.executable, "-c", "from saidwhen import config"],
+        env={
+            **os.environ,
+            "PYTHONPATH": str(ROOT / "src"),
+            name: "~no-such-account-example/data",
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+    assert result.returncode == 1
+    assert len(result.stderr.splitlines()) == 1
+    assert name in result.stderr
+    assert "no-such-account-example" not in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("value", "accepted"),
+    [
+        ("  synthetic  ", "synthetic"),
+        (" \n", None),
+        ("\u201csynthetic\u201d", None),
+        ("synth\netic", None),
+    ],
+    ids=["padded", "blank", "curly-quotes", "line-break"],
+)
+def test_api_key_that_cannot_be_a_header_is_refused_without_showing_it(
+    value: str,
+    accepted: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", value)
+
+    assert config._optional_secret("OPENAI_API_KEY") == accepted
+
+    warning = capsys.readouterr().err
+    assert ("OPENAI_API_KEY" in warning) is (accepted is None and bool(value.strip()))
+    assert "synth" not in warning
 
 
 @pytest.mark.parametrize("key", ["America", "x" * 5000], ids=["directory", "overlong"])

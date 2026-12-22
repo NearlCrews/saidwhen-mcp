@@ -163,7 +163,8 @@ def get_openai_client() -> Any:
     except ImportError:
         print("  openai SDK not installed", file=sys.stderr)
         return None
-    except ValueError as error:
+    except (OSError, ValueError) as error:
+        # OSError: the CA bundle the environment names cannot be read.
         print(
             f"  OpenAI client configuration error ({type(error).__name__})",
             file=sys.stderr,
@@ -226,7 +227,11 @@ def embed_texts(
         raise RuntimeError("embedding runtime budget exhausted")
     client = get_openai_client()
     if client is None:
-        raise RuntimeError("OPENAI_API_KEY not set")
+        raise RuntimeError(
+            "OpenAI client is unavailable"
+            if has_completion_credentials()
+            else "OPENAI_API_KEY not set"
+        )
     try:
         from openai import OpenAIError
     except ImportError as error:
@@ -237,7 +242,9 @@ def embed_texts(
             model=config.EMBED_MODEL,
             dimensions=config.VECTOR_DIM,
         )
-    except (OpenAIError, OSError) as error:
+    except (OpenAIError, OSError, ValueError, AttributeError, TypeError) as error:
+        # The SDK lets an unencodable request (ValueError) and an answer that
+        # is not the documented JSON (the other two, or ValueError) through.
         raise RuntimeError(f"embedding batch failed ({type(error).__name__})") from None
     try:
         response_items = list(response.data)

@@ -81,9 +81,19 @@ edit/unsend stamps only from the oldest mirrored message inside
 every synced row. A message joined to several chats is mirrored under its
 lowest chat ROWID. Fetched rows that render no searchable text (reactions
 outside the known tapback set, blank bodies) or whose date Python cannot
-represent are not mirrored, but they do advance the ROWID watermark: their
-content is already final, and any later edit or unsend reaches the mirror
-through the revision stamps.
+represent are not mirrored, but they do advance the ROWID watermark. A later
+edit or unsend reaches the mirror through the revision stamps. The sweep also
+rereads rows from the overlap window that the mirror lacks or holds without a
+chat, because Messages can fill those in without a stamp; older ones need
+`--full`. An edit that leaves an ordinary message with neither body nor
+attachment is mirrored as an unsend; a body that is present but cannot be
+decoded leaves the mirrored text alone. Bytes in a message body that are not
+valid UTF-8 become replacement characters, so one malformed message cannot
+stop sync.
+
+A reaction's text quotes the message it reacts to. The quote is removed when
+that message is unsent or purged, and kept when it only disappeared from
+`chat.db`.
 
 The SQLite mirror is an archive by default. Incremental sync never deletes
 source or mirror rows merely because they disappeared from Messages.
@@ -94,7 +104,11 @@ is a separate forward-only local retention policy.
 A source ROWID/GUID identity conflict is a generation boundary, not a normal
 edit. Sync stops before mutation and emits the stable
 `source_identity_conflict` error instead of guessing how to combine a restored
-Messages database with existing retention and action state.
+Messages database with existing retention and action state. Every run first
+compares the message GUIDs of a bounded sample of the newest rows it has
+already read, because a replacement with lower ROWIDs has no new rows to
+compare. If the mirror holds none of the sampled rows, it warns and continues.
+A changed chat GUID is not a conflict: Messages can rewrite those in place.
 
 ## Contact names and identities
 
@@ -154,8 +168,8 @@ The configured `IMSG_DATA_DIR` is one coherent recovery unit and is hardened to
 owner-only access. It contains:
 
 - the SQLite mirror, local FTS, schema migrations, contacts, message/chat
-  relations, action ledger, integration health, the chunk-rebuild queue (with
-  per-chat removal floors), and the pending vector-deletion queue;
+  relations, action ledger, integration health, the chunk-rebuild queue, and
+  the pending vector-deletion queue;
 - JSON sync/scanner watermarks and owner-only lock files;
 - local chunk metadata and, when enabled, LanceDB vectors/index state.
 
@@ -165,7 +179,9 @@ representations silently inconsistent. Chunk IDs are content-addressed:
 rebuilds rewrite only chunks whose text changed, unchanged chunks keep their
 embeddings, and chunks whose messages are no longer mirrored are kept as
 history because nothing can regenerate them. Messages may keep only recent
-history in `chat.db`, so the mirror can be the only long-term copy. Replaced
+history in `chat.db`, so the mirror can be the only long-term copy. When a
+message is deleted, moved to another chat, or redated, exactly the chunks whose
+time span holds its old place are removed in the same transaction. Replaced
 vector IDs are queued and deleted before semantic reads reopen, even when
 indexing is currently disabled. Semantic health/fingerprint state
 blocks retrieval when the configured embedding model or dimensions do not
@@ -177,10 +193,11 @@ logs are outside `IMSG_DATA_DIR`; they require separate deployment recovery.
 ## Search and MCP contract
 
 Local FTS is the default and requires no API key. It first runs the query as
-written (implicit AND) and, only when that matches nothing, an OR of its
-non-filler keywords; responses report `query_strategy`. Semantic indexing
-stays off until `IMSG_ENABLE_SEMANTIC_INDEX=1`; possession of a key alone is
-insufficient. `semantic`, `vector`, and `hybrid` search upload the query and
+written (implicit AND), or with its words quoted when FTS5 refuses the
+punctuation, and, only when that matches nothing, an OR of its non-filler
+keywords; responses report `query_strategy`. Semantic indexing stays off until
+`IMSG_ENABLE_SEMANTIC_INDEX=1`; possession of a key alone is insufficient.
+`semantic`, `vector`, and `hybrid` search upload the query and
 may use stored externally generated vectors. `local` and `fts` remain local.
 The default mode, `auto`, is the mode the owner configured, `local` unless
 they chose otherwise; see [Modes](search.md#modes).
@@ -190,10 +207,10 @@ errors use one stable envelope, defined with its codes in
 [LLM safety](llm-safety.md#result-contract). Error envelopes are also flagged
 `isError` on the wire, and results are sent as compact JSON matching
 `structuredContent`. Protocol/schema rejection can occur before a tool
-function runs. Successful tool envelopes include `external_api_used`; every
-result count, offset, cursor, nested identity list, and UTF-8 response is
-bounded. Message bodies and previews are fenced and must be treated as
-untrusted archive data.
+function runs. Successful tool envelopes include `external_api_used`, as do
+errors that follow an upload of the query; every result count, offset,
+cursor, nested identity list, and UTF-8 response is bounded. Message bodies
+and previews are fenced and must be treated as untrusted archive data.
 
 ## Action extraction and side effects
 
@@ -216,6 +233,11 @@ scanner:
    `--review-actions`;
 8. writes only when both `IMSG_ACTIONS_ENABLED=1` and `--live` are present.
 
+The watermark passes a trigger once step 5 has stored its answer. A write that
+fails after that is retried from the ledger at the start of a later live run,
+without another model call; see
+[Writes that wait](actions.md#writes-that-wait).
+
 None of these steps run without `IMSG_ACTIONS_ENABLED=1`; possession of a key
 alone sends nothing.
 
@@ -230,10 +252,12 @@ Why a retry cannot duplicate or misdirect a write:
   it is never repeated blindly. The scanner first checks that Reminders
   answers, so a missing permission leaves the reminder queued. When a write
   reports failure, or an earlier run stopped mid-write, it asks Reminders
-  whether the reminder exists (same title, same notes up to the optional
-  excerpt): found is recorded as written with the reminder's ID, confirmed
-  absent is written (once more, for a reported failure), and only no answer,
-  a second failure, or an actionable source edit stops in `needs_review`.
+  whether the reminder exists (same title, same details and conversation
+  time, and not recorded for another action): found is recorded as written
+  with the reminder's ID, confirmed absent is written (once more, for a
+  reported failure), and no answer, an answer that may mean another reminder
+  from the same message, a second failure, or an actionable source edit stops
+  in `needs_review`.
 - **One item per plan.** Because the key names a message and not a plan,
   retries alone would let every message that repeats a plan create its own
   item. `actions/duplicates.py` closes that gap locally, with no provider call

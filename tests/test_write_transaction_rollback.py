@@ -8,10 +8,15 @@ half the work pending on the shared connection, where the next unrelated
 
 from __future__ import annotations
 
+import sqlite3
+import sys
+
 import pytest
 
+from saidwhen import sync
 from saidwhen.actions import ledger
 from saidwhen.store import db
+from tests._chat_db_harness import add_chat, add_messages
 from tests._helpers import make_action
 from tests._provider_contacts import PHONE, use_providers
 
@@ -115,3 +120,39 @@ def test_contact_refresh_rolls_back_on_any_exit(mirror, monkeypatch, error):
     assert not mirror.in_transaction
     assert mirror.execute("SELECT COUNT(*) FROM contact_aliases").fetchone()[0] == 0
     assert db.get_contact_names(mirror, [PHONE]) == {PHONE: PHONE}
+
+
+def test_recording_a_failed_sync_does_not_publish_half_of_it(mirror, chat_db, monkeypatch):
+    add_chat(chat_db, 2, "Work")
+    add_messages(chat_db, [1])
+    sync.sync()
+    with sqlite3.connect(chat_db) as source:
+        source.execute("UPDATE chat SET display_name='Renamed '||ROWID")
+    real_upsert_chat = db.upsert_chat
+
+    def fail_on_second_chat(conn, chat_id, *args):
+        if chat_id == 2:
+            raise sqlite3.OperationalError("disk I/O error")
+        real_upsert_chat(conn, chat_id, *args)
+
+    monkeypatch.setattr(db, "upsert_chat", fail_on_second_chat)
+    monkeypatch.setattr(sys, "argv", ["saidwhen-sync"])
+
+    assert sync._entrypoint() == 1
+
+    # The entry point closed the shared connection; read what it committed.
+    conn = db.get_conn()
+    names = dict(conn.execute("SELECT chat_id,display_name FROM chats").fetchall())
+    assert names == {1: "Family", 2: "Work"}
+    assert not db.has_pending_chunk_rebuilds(conn)
+    assert db.get_integration_state(conn, "last_sync")["status"] == "error"
+
+
+def test_recording_an_error_drops_whatever_the_failed_operation_left_open(mirror):
+    mirror.execute("INSERT INTO chunk_rebuild_queue(chat_id,reason,queued_unix) VALUES(1,'x',1)")
+    assert mirror.in_transaction
+
+    sync._record_sync_error(RuntimeError("synthetic"))
+
+    assert not db.has_pending_chunk_rebuilds(mirror)
+    assert db.get_integration_state(mirror, "last_sync")["error"] == "RuntimeError"

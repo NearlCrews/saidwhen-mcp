@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from types import SimpleNamespace
 
 import pytest
 
@@ -514,6 +515,29 @@ def test_backfill_calendar_transport_failures_are_contained(monkeypatch, capsys)
     assert "private" not in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("body", [b"<html>private page</html>", b"[]", b"\xff"])
+def test_backfill_contains_a_calendar_reply_that_is_no_event(monkeypatch, capsys, body):
+    """The Google client hands back a body it cannot parse as it came."""
+    from googleapiclient.model import JsonModel
+
+    class _Operation:
+        def execute(self):
+            return JsonModel().deserialize(body)
+
+    events = SimpleNamespace(get=lambda **_: _Operation())
+    monkeypatch.setattr(config, "CALENDAR_ID", "x@example.com")
+    monkeypatch.setattr(
+        action_scanner.google_api,
+        "get_calendar_service",
+        lambda **_: SimpleNamespace(events=lambda: events),
+    )
+
+    with pytest.raises(RuntimeError, match="Calendar API get failed"):
+        action_scanner._get_calendar_event("event-id")
+    assert action_scanner.backfill_event("event-id") == 2
+    assert "private" not in capsys.readouterr().err
+
+
 def test_backfill_calendar_helpers_require_calendar_id_before_api(monkeypatch):
     monkeypatch.setattr(action_scanner.config, "CALENDAR_ID", "")
     captured = failing_calendar_service(monkeypatch, AssertionError("API must not be called"))
@@ -572,3 +596,135 @@ def test_all_day_backfill_matches_on_a_midnight_gap_day(santiago, monkeypatch):
 
     assert action_scanner.backfill_event("event-id") == 0
     assert patched == ["event-id"]
+
+
+# ---------------------------------------------------------------------------
+# An event the ledger knows
+# ---------------------------------------------------------------------------
+
+_SENT = 1_785_800_000.0  # 2026-08-03 local
+
+
+@pytest.fixture
+def recorded_event(mirror, monkeypatch) -> dict:
+    """An event made from message 2 of a group chat, an hour after it was sent."""
+    _add_chat(mirror, chat_id=1, participants="+15550000006,+15550000007", name="A Group")
+    for rowid, offset in ((1, -60), (2, 0), (3, 60)):
+        _insert_context_message(mirror, rowid=rowid, timestamp=_SENT + offset)
+    mirror.commit()
+    action = action_scanner.Action(
+        type="calendar_event",
+        title="Dinner",
+        sender="+15550000006",
+        confidence=0.9,
+        date="2026-08-05",
+        time="19:00",
+        source_rowids=[2],
+        source_revision=0,
+    )
+    action_scanner._reserve_action_batches(mirror, [action], [2], trigger_revisions={2: 0})
+    key = action_scanner._action_fingerprint(action)
+    event_id = action_scanner._calendar_event_id(key)
+    action_scanner._mark_action_created(mirror, key, event_id)
+    event = {
+        "id": event_id,
+        "status": "confirmed",
+        "summary": "Dinner",
+        "description": "Old",
+        "start": {"dateTime": "2026-08-05T19:00:00-04:00"},
+        "created": "2026-08-04T00:33:20Z",
+        "extendedProperties": {
+            "private": {"imessage_search": "1", "imessage_sender": "+15550000006"}
+        },
+    }
+    monkeypatch.setattr(action_plan_changes, "_get_calendar_event", lambda _event_id: event)
+    return event
+
+
+def _record_extraction(monkeypatch, actions: list[action_scanner.Action]) -> list[bursts.Burst]:
+    seen: list[bursts.Burst] = []
+
+    def _extract(burst_list):
+        seen.extend(burst_list)
+        return actions
+
+    monkeypatch.setattr(action_plan_changes, "extract_actions", _extract)
+    return seen
+
+
+def test_backfill_reads_the_message_the_ledger_recorded(recorded_event, monkeypatch):
+    """No search by contact and creation time: a group, or a late run, defeats it."""
+    seen = _record_extraction(monkeypatch, [_calendar_action(date="2026-08-05", time="19:00")])
+    monkeypatch.setattr(
+        action_plan_changes,
+        "_find_chat_for_contact",
+        lambda _name: pytest.fail("a recorded event needs no chat search"),
+    )
+    patched = []
+    monkeypatch.setattr(
+        action_plan_changes,
+        "_patch_event_description",
+        lambda event_id, _description: patched.append(event_id) or True,
+    )
+
+    assert action_scanner.backfill_event(recorded_event["id"]) == 0
+
+    assert patched == [recorded_event["id"]]
+    assert [(m["rowid"], m["is_context"]) for burst in seen for m in burst.messages] == [
+        (1, True),
+        (2, False),
+        (3, True),
+    ]
+
+
+def test_backfill_stops_when_the_recorded_message_was_unsent(mirror, recorded_event, monkeypatch):
+    mirror.execute("UPDATE messages SET date_retracted = 80 WHERE rowid = 2")
+    mirror.commit()
+    monkeypatch.setattr(
+        action_plan_changes,
+        "extract_actions",
+        lambda _bursts: pytest.fail("the neighbours are not what the event was made from"),
+    )
+
+    assert action_scanner.backfill_event(recorded_event["id"]) == 6
+
+
+def test_backfill_refuses_a_deleted_event(recorded_event, monkeypatch):
+    """Calendar answers for a deleted event, and a PATCH would touch it."""
+    recorded_event["status"] = "cancelled"
+    monkeypatch.setattr(
+        action_plan_changes,
+        "extract_actions",
+        lambda _bursts: pytest.fail("a deleted event must not upload anything"),
+    )
+    monkeypatch.setattr(
+        action_plan_changes,
+        "_patch_event_description",
+        lambda *_: pytest.fail("a deleted event must not be patched"),
+    )
+
+    assert action_scanner.backfill_event(recorded_event["id"]) == 2
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--backfill", ""],
+        ["--backfill", "  "],
+        ["--backfill", "", "--live"],
+        ["--resolve-action", "", "--resolution", "dismissed"],
+        ["--resolve-action", ""],
+    ],
+)
+def test_an_empty_argument_is_an_error_not_a_scan(monkeypatch, argv):
+    """An unset shell variable must not start a run that uploads messages."""
+    monkeypatch.setattr(config, "ACTIONS_ENABLED", True)
+    monkeypatch.setattr(
+        action_scanner, "_acquire_run_lock", lambda: pytest.fail("nothing may start")
+    )
+    monkeypatch.setattr("sys.argv", ["saidwhen-actions", *argv])
+
+    with pytest.raises(SystemExit) as raised:
+        action_scanner.main()
+
+    assert raised.value.code == 2

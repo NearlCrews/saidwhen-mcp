@@ -26,6 +26,7 @@ from googleapiclient.errors import HttpError
 
 from saidwhen import config
 from saidwhen.actions.extraction import Action, _calendar_event_datetimes
+from saidwhen.actions.ledger import _unclaimed_reminder
 from saidwhen.actions.text import (
     _UNTRUSTED_NOTE_PREFIX,
     _calendar_text,
@@ -90,23 +91,32 @@ on run argv
     end timeout
 end run
 """
-# Finds a reminder this project wrote: the exact title, and notes that begin
-# with the part that never changes (details, conversation time, handle). The
-# opt-in excerpt after it can differ between two looks at one conversation.
-# Prints the reminder's id, or nothing when there is none.
+# Finds the reminders this project wrote for one action: the exact title, and
+# notes that begin with one of the given heads (see ``_notes_heads``). Prints
+# one id per line, or nothing when there is none.
 _FIND_REMINDER_SCRIPT = """\
 on run argv
-    set {theTitle, notesHead} to argv
+    set theTitle to item 1 of argv
+    set notesHeads to rest of argv
+    set headCount to count of notesHeads
+    set foundIds to {}
     with timeout of 25 seconds
         tell application "Reminders"
             repeat with candidate in (reminders whose name is theTitle)
                 try
-                    if (body of candidate) starts with notesHead then return id of candidate
+                    set theNotes to body of candidate
+                    repeat with i from 1 to headCount
+                        if theNotes starts with (item i of notesHeads) then
+                            set end of foundIds to (id of candidate)
+                            exit repeat
+                        end if
+                    end repeat
                 end try
             end repeat
-            return ""
         end tell
     end timeout
+    set AppleScript's text item delimiters to linefeed
+    return foundIds as text
 end run
 """
 # Looking through every reminder takes seconds, so the lookup gets longer
@@ -161,6 +171,11 @@ def _fit_tail_lines(lines: list[str], budget: int) -> list[str]:
     return kept
 
 
+def _backref_head(stamp: str) -> str:
+    """Start of every back-reference: fixed by the trigger message alone."""
+    return f"From iMessage conversation on {stamp}"
+
+
 def _action_excerpt_and_backref(trigger_rowid: int | None) -> tuple[str, str]:
     """Mirror-derived conversation excerpt (opt-in) plus a chat back-reference.
 
@@ -189,7 +204,7 @@ def _action_excerpt_and_backref(trigger_rowid: int | None) -> tuple[str, str]:
         # A row mirrored by an earlier version with a date no calendar holds.
         return "", ""
     if config.ACTION_EXCERPT_MAX_MESSAGES <= 0:
-        return "", f"From iMessage conversation on {stamp}."
+        return "", f"{_backref_head(stamp)}."
 
     context = bursts.fetch_burst_context(trigger["chat_id"], trigger_ts)
     # Context rows already carry display names from one batched lookup.
@@ -226,9 +241,7 @@ def _action_excerpt_and_backref(trigger_rowid: int | None) -> tuple[str, str]:
         lines.append(f"[{line_stamp}] {name}: {text}")
     lines = _fit_tail_lines(lines, config.ACTION_EXCERPT_MAX_CHARS)
     span_start = datetime.fromtimestamp(rows[0]["date_unix"], config.TZ).strftime("%H:%M")
-    backref = (
-        f"From iMessage conversation on {stamp} ({len(rows)} messages, {span_start}–{stamp[-5:]})."
-    )
+    backref = f"{_backref_head(stamp)} ({len(rows)} messages, {span_start}–{stamp[-5:]})."
     return "\n".join(lines), backref
 
 
@@ -257,6 +270,33 @@ def _assemble_notes(
     if not lines:
         return head
     return head + "\n" + "\n".join(lines)
+
+
+_BACKREF_HEAD_RE = re.compile(re.escape(_backref_head("")) + r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}")
+
+
+def _notes_heads(action: Action, description: str, sender: str, backref: str) -> tuple[str, ...]:
+    """Return how the notes of this reminder can begin, whenever it was written.
+
+    A message that is mirrored late changes the excerpt and the message count
+    and time span before it, so a head ends at the conversation's time.
+    ``description`` says where the reminder is unless ``remindctl`` geofenced
+    it, and ``remindctl`` can come or go between the write and the lookup, so
+    a reminder with a place has two heads.
+    """
+    described = [description]
+    geofence = _reminder_geofence(action)
+    if geofence:
+        described.append(_with_place(description, geofence))
+    stamped = _BACKREF_HEAD_RE.match(backref)
+    if stamped is None:
+        return tuple(_assemble_notes(text, sender) for text in described)
+    return tuple(_assemble_notes(text, "", backref=stamped.group()) for text in described)
+
+
+def _with_place(description: str, place: str) -> str:
+    """Keep a venue readable in the notes of a reminder without a geofence."""
+    return f"{description} (Place: {place})"
 
 
 def _assemble_calendar_notes(
@@ -443,8 +483,8 @@ class _ReminderContent:
 
     title: str
     notes: str
-    # The start of ``notes`` that does not depend on the opt-in excerpt.
-    notes_head: str
+    # How the notes of an earlier write of this reminder can begin.
+    notes_heads: tuple[str, ...]
     priority: str
     due_day: date_type | None
     due_seconds: int | None
@@ -497,19 +537,24 @@ def _reminder_content(action: Action) -> _ReminderContent:
         due_day = config.parse_calendar_date(action.date)
         if action.time:
             wall_time = config.parse_naive_datetime(f"{action.date} {action.time}")
-            config.localize_wall_time(wall_time)
-            due_seconds = wall_time.hour * 3600 + wall_time.minute * 60
+            # Both helpers read a due time in this Mac's own zone, which can
+            # differ from the configured one.
+            due = config.localize_wall_time(wall_time).astimezone()
+            due_day = due.date()
+            due_seconds = due.hour * 3600 + due.minute * 60
 
     geofence = _reminder_geofence(action)
     use_remindctl = bool(geofence) and _remindctl_available()
-    if geofence and not use_remindctl:
-        # Without a geofence the venue would be lost; keep it readable.
-        description = f"{description} (Place: {geofence})"
     excerpt, backref = _action_excerpt_and_backref(action.trigger_rowid)
     return _ReminderContent(
         title=_tagged_title(raw_title, display_sender),
-        notes=_assemble_notes(description, sender, excerpt=excerpt, backref=backref),
-        notes_head=_assemble_notes(description, sender, backref=backref),
+        notes=_assemble_notes(
+            _with_place(description, geofence) if geofence and not use_remindctl else description,
+            sender,
+            excerpt=excerpt,
+            backref=backref,
+        ),
+        notes_heads=_notes_heads(action, description, sender, backref),
         priority=raw_priority if raw_priority in {"high", "medium", "low"} else "none",
         due_day=due_day,
         due_seconds=due_seconds,
@@ -581,7 +626,7 @@ def find_reminder(action: Action) -> str | None:
     ``None`` means Reminders answered and holds no such reminder, so writing
     it cannot make a second copy. Raises ``ReminderLookupError`` when that
     could not be established (no permission, no answer in time, an invalid
-    date in the action).
+    date in the action, or a reminder that may be a sibling action's).
     """
     try:
         reminder = _reminder_content(action)
@@ -592,7 +637,7 @@ def find_reminder(action: Action) -> str | None:
                 _FIND_REMINDER_SCRIPT,
                 "--",
                 reminder.title,
-                reminder.notes_head,
+                *reminder.notes_heads,
             ],
             timeout=_REMINDER_LOOKUP_TIMEOUT_SECONDS,
             max_output_bytes=_REMINDER_TOOL_MAX_OUTPUT_BYTES,
@@ -606,12 +651,16 @@ def find_reminder(action: Action) -> str | None:
         raise ReminderLookupError(type(e).__name__) from e
     if result.returncode != 0:
         raise ReminderLookupError(f"lookup exited with status {result.returncode}")
-    if not result.stdout.strip():
-        return None
-    reminder_id = _reminder_id(result.stdout)
-    if reminder_id is None:
+    found = [_reminder_id(line) for line in result.stdout.splitlines() if line.strip()]
+    reminder_ids = [reminder_id for reminder_id in found if reminder_id is not None]
+    if len(reminder_ids) != len(found):
         raise ReminderLookupError("lookup returned an unexpected answer")
-    return reminder_id
+    if not reminder_ids:
+        return None
+    try:
+        return _unclaimed_reminder(db.get_conn(), action, reminder_ids)
+    except (sqlite3.Error, LookupError) as e:
+        raise ReminderLookupError(type(e).__name__) from e
 
 
 def _reminder_geofence(action: Action) -> str:
@@ -764,12 +813,15 @@ def _get_calendar_event(event_id: str) -> dict[str, Any]:
     calendar_id = _calendar_id()
     try:
         service = google_api.get_calendar_service(interactive=False)
-        event: dict[str, Any] = (
-            service.events().get(calendarId=calendar_id, eventId=event_id).execute()
-        )
-        return event
+        event = service.events().get(calendarId=calendar_id, eventId=event_id).execute()
     except google_api.API_CALL_ERRORS as e:
         raise RuntimeError(f"Calendar API get failed ({_safe_extraction_error(e)})") from None
+    except UnicodeDecodeError:
+        event = None
+    # The client returns a body that is not JSON as plain text.
+    if not isinstance(event, dict):
+        raise RuntimeError("Calendar API get failed (the reply was not an event)")
+    return event
 
 
 def _patch_event_description(event_id: str, new_description: str) -> bool:

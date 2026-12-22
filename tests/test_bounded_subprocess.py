@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import os
+import signal
 import sys
+import time
+from pathlib import Path
 
 import pytest
 
@@ -106,3 +110,59 @@ def test_child_does_not_inherit_secrets_from_the_parent_environment(monkeypatch)
     assert child["HOME"] == "/nonexistent-test-home"
     assert child["LC_ALL"] == "en_US.UTF-8"
     assert child["TZ"] == "America/New_York"
+
+
+def _is_running(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+_GRANDCHILD = """
+import os, signal, sys, time
+pid_file, on_term, leader, leader_pid = sys.argv[1:]
+if on_term == "ignore":
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+with open(pid_file, "w") as handle:
+    handle.write(str(os.getpid()))
+while leader == "exit" and os.getppid() == int(leader_pid):
+    time.sleep(0.01)
+os.write(1, b"x" * 64)
+time.sleep(60)
+"""
+_LEADER = """
+import os, subprocess, sys, time
+subprocess.Popen([sys.executable, "-c", *sys.argv[1:], str(os.getpid())])
+if sys.argv[4] == "stay":
+    time.sleep(60)
+"""
+
+
+@pytest.mark.parametrize("on_term", ["default", "ignore"])
+@pytest.mark.parametrize("leader", ["exit", "stay"])
+def test_cleanup_stops_a_grandchild_that_outlives_its_parent(
+    tmp_path: Path, on_term: str, leader: str
+) -> None:
+    """The grandchild breaks the output cap once it is ready, so nothing here is timed."""
+    pid_file = tmp_path / "pid"
+
+    with pytest.raises(bounded_subprocess.ProcessOutputLimitError):
+        bounded_subprocess.run(
+            [sys.executable, "-c", _LEADER, _GRANDCHILD, str(pid_file), on_term, leader],
+            timeout=30,
+            max_output_bytes=16,
+        )
+
+    grandchild = int(pid_file.read_text(encoding="utf-8"))
+    try:
+        # A killed orphan disappears once the system reaps it.
+        for _ in range(200):
+            if not _is_running(grandchild):
+                break
+            time.sleep(0.02)
+        assert not _is_running(grandchild)
+    finally:
+        if _is_running(grandchild):
+            os.kill(grandchild, signal.SIGKILL)

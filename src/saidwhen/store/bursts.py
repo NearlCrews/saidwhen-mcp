@@ -13,14 +13,14 @@ Public API
 ----------
 - :class:`Burst` — one chat's worth of contiguous messages.
 - :func:`group_into_bursts` — pure grouping (no I/O).
-- :func:`fetch_burst_context` — DB lookback for messages preceding a burst.
+- :func:`fetch_burst_context` — DB lookup of the messages around a burst.
 """
 
 from __future__ import annotations
 
 import math
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -30,7 +30,7 @@ from saidwhen.store import db, message_types
 # Burst boundary: gap between adjacent messages >= ``gap_min`` minutes.
 DEFAULT_GAP_MIN: int = 5
 
-# Lookback window (minutes) for context messages preceding a burst.
+# Window (minutes) for context messages before a burst, and after it on request.
 DEFAULT_LOOKBACK_MIN: int = 15
 
 # SELECT/FROM/JOIN clause shared by inbound-message queries that produce
@@ -274,18 +274,24 @@ def fetch_burst_context(
     chat_id: int | str | None,
     before_ts: float,
     lookback_min: float = DEFAULT_LOOKBACK_MIN,
+    *,
+    through_ts: float | None = None,
+    exclude_rowids: Collection[int] = (),
 ) -> list[dict[str, Any]]:
-    """Fetch lookback context messages for a burst from the SQLite mirror.
+    """Fetch the context messages of a burst from the SQLite mirror.
 
     Returns conversation messages from ``chat_id`` whose ``date_unix`` falls in
     ``[before_ts - lookback_min*60, before_ts)`` (inclusive lower bound,
     exclusive upper bound). Each returned dict has the same shape as
     :func:`saidwhen.actions.extraction.fetch_new_messages` output, plus
-    ``is_context=True``.
-    At most :data:`config.ACTION_CONTEXT_MAX_MESSAGES` nearest preceding
-    messages are returned. If older context was omitted, every returned
-    message has ``context_truncated=True`` so the prompt cannot mistake the
-    bounded window for a complete conversation.
+    ``is_context=True``. ``through_ts``, the time of the burst's last message,
+    extends the window to the messages inside the burst and up to the same
+    ``lookback_min`` after it. ``exclude_rowids`` names the burst's own
+    messages, which are not context.
+    At most :data:`config.ACTION_CONTEXT_MAX_MESSAGES` messages are returned,
+    the nearest to the burst. If others were omitted, every returned message
+    has ``context_truncated=True`` so the prompt cannot mistake the bounded
+    window for a complete conversation.
 
     A mirror read failure raises a message-safe :class:`RuntimeError`.
     Callers must not continue or advance their scanner watermark with
@@ -303,7 +309,13 @@ def fetch_burst_context(
         return []
 
     before_ts = _finite_float(before_ts, "before_ts must be a finite number")
-    cutoff_ts = before_ts - _minutes_to_seconds(lookback_min, name="lookback_min")
+    window_secs = _minutes_to_seconds(lookback_min, name="lookback_min")
+    if through_ts is None:
+        last_ts = until_ts = before_ts
+    else:
+        last_ts = _finite_float(through_ts, "through_ts must be a finite number")
+        until_ts = last_ts + window_secs
+    excluded_sql, excluded = db.sql_in_list(list(exclude_rowids))
     max_messages = config.ACTION_CONTEXT_MAX_MESSAGES
 
     try:
@@ -318,11 +330,21 @@ def fetch_burst_context(
               AND m.date_unix < ?
               AND """
             + CONVERSATION_TEXT_FILTER_SQL
-            + """
-            ORDER BY m.date_unix DESC, m.rowid DESC
+            + f"""
+              AND m.rowid NOT IN {excluded_sql}
+            ORDER BY MAX(? - m.date_unix, m.date_unix - ?, 0),
+                     m.date_unix DESC, m.rowid DESC
             LIMIT ?
             """,
-            (chat_id, cutoff_ts, before_ts, max_messages + 1),
+            (
+                chat_id,
+                before_ts - window_secs,
+                until_ts,
+                *excluded,
+                before_ts,
+                last_ts,
+                max_messages + 1,
+            ),
         ).fetchall()
     except sqlite3.Error as e:
         raise RuntimeError("burst context read failed") from e
@@ -331,7 +353,7 @@ def fetch_burst_context(
         return []
 
     truncated = len(rows) > max_messages
-    rows = list(reversed(rows[:max_messages]))
+    rows = sorted(rows[:max_messages], key=lambda row: (row["date_unix"], row["rowid"]))
     try:
         contacts = contact_names_for_rows(conn, rows)
     except sqlite3.Error as e:
