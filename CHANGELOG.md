@@ -5,6 +5,11 @@ All notable changes are documented here. The project follows
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-22
+
+To upgrade, run `git pull && ./setup.sh`, then restart the MCP host. The archive
+format is the same as in 0.2.0.
+
 ### Changed
 
 - **Dependencies.** All pinned packages are on their newest releases, among
@@ -251,6 +256,7 @@ Initial public release.
   every helper executable runs with a timeout, an output ceiling, and a
   minimal environment.
 
-[Unreleased]: https://github.com/NearlCrews/saidwhen-mcp/compare/v0.2.0...main
+[Unreleased]: https://github.com/NearlCrews/saidwhen-mcp/compare/v0.2.1...main
+[0.2.1]: https://github.com/NearlCrews/saidwhen-mcp/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/NearlCrews/saidwhen-mcp/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/NearlCrews/saidwhen-mcp/releases/tag/v0.1.0
