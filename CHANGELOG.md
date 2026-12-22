@@ -5,6 +5,14 @@ All notable changes are documented here. The project follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-22
+
+### Upgrading from 0.1.0
+
+Run `git pull && ./setup.sh`. The first sync then upgrades the archive to
+schema v24, and version 0.1.0 can no longer open it. After that sync, restart
+the app that runs the MCP server; until then its tools can fail.
+
 ### Changed
 
 - **Agent skill layout.** The bundled skill moved from `skills/saidwhen/`
@@ -51,6 +59,8 @@ All notable changes are documented here. The project follows
   ignoring it and answering a wider question.
 - **Reactions in search.** Local search lists tapback reactions after every
   message and marks them `is_reaction`.
+- **Dependencies.** The OpenAI, Google and httpx2 clients moved to their current
+  releases.
 
 ### Fixed
 
@@ -234,5 +244,6 @@ Initial public release.
   every helper executable runs with a timeout, an output ceiling, and a
   minimal environment.
 
-[Unreleased]: https://github.com/NearlCrews/saidwhen-mcp/compare/v0.1.0...main
+[Unreleased]: https://github.com/NearlCrews/saidwhen-mcp/compare/v0.2.0...main
+[0.2.0]: https://github.com/NearlCrews/saidwhen-mcp/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/NearlCrews/saidwhen-mcp/releases/tag/v0.1.0
