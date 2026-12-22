@@ -140,30 +140,35 @@ These checks must not be added to automated tests.
 
 ## Last verified
 
-On 2026-12-06, every direct pin and pinned GitHub Action was checked against
+On 2026-12-22, every direct pin and pinned GitHub Action was checked against
 PyPI and the action release pages and moved to the newest stable release
-(OpenAI SDK 3.65.0, LanceDB 0.42.1, httpx2 2.18.0, Pydantic 2.14.4, the
-Google client updates, coverage 7.18.0, Ruff 0.17.6, CodeQL action v4.39.5,
-and dependency-review action v5.0.1; the rest were already current), and
-`phonenumbers` 9.0.45 was added. The one breaking change in the OpenAI SDK
-range (Evals and saved prompt references) touches nothing this project
-calls, the installed client still accepts every request parameter the
-project sends, and a synthetic-data LanceDB 0.42.1 run exercised each table,
-index, search, delete, and compaction call.
+(OpenAI SDK 3.74.1, MCP SDK 2.4.0, PyArrow 27.0.0, google-auth 2.63.7,
+google-auth-oauthlib 1.6.0, phonenumbers 9.0.46, mypy 2.5.0, Ruff 0.17.8,
+shellcheck-py 0.12.0.1, and CodeQL action v4.39.7; the rest were already
+current). These checks compared the old and the new versions on synthetic data:
 
-The 1,760-test mocked suite passed in clean Python 3.11.15 and 3.15.2
-environments installed from the exact pins (3.15 with `DeprecationWarning`
-escalated to errors) with 89% branch-aware coverage, alongside Ruff lint and
-format, mypy, pip consistency, `pip-audit`, the `detect-secrets` baseline,
-shell syntax, ShellCheck, and LaunchAgent plist validation. No live service
-or private store was used for those checks.
+- The OpenAI SDK with a recorded transport sent identical extraction requests
+  and handled failed, cut-off, and non-JSON replies the same way.
+- The stdio server returned identical results. MCP SDK 2.4 leaves generated
+  titles out of the tool schemas, and its argument errors no longer repeat the
+  caller's input.
+- A LanceDB table written with PyArrow 26 was read, extended, searched, and
+  compacted with PyArrow 27.
 
-The AppleScript reminder path was also checked live, with the owner's
+The 2,325-test mocked suite passed in clean Python 3.11.15, 3.14.11, and
+3.15.3 environments installed from the exact pins (3.15 also with
+`DeprecationWarning` escalated to errors) with 91% branch-aware coverage,
+alongside Ruff lint and format, mypy, pip consistency, `pip-audit`, the
+`detect-secrets` baseline, shell syntax, ShellCheck, and LaunchAgent plist
+validation. No live service or private store was used for those checks.
+
+The AppleScript reminder path was checked live on 2026-12-06, with the owner's
 approval: two uniquely named synthetic reminders (one timed, one all-day)
 were written to the default list, read back, and deleted, and a write to a
 list that does not exist failed without creating anything. The lookup that
 confirms a write found a synthetic reminder by the ID its write returned and
-found nothing for a different title or different notes.
+found nothing for a different title or different notes. On 2026-12-22 the
+current lookup told two synthetic reminders with the same title apart.
 
 This is point-in-time evidence, not a guarantee that later macOS privacy
 changes, OAuth expiry or revocation, provider outages, account changes, or

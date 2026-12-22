@@ -5,6 +5,13 @@ All notable changes are documented here. The project follows
 
 ## [Unreleased]
 
+### Changed
+
+- **Dependencies.** All pinned packages are on their newest releases, among
+  them PyArrow 27, the MCP SDK 2.4, and the OpenAI SDK 3.74. Tool schemas no
+  longer carry generated titles, and an argument error no longer repeats the
+  caller's input.
+
 ## [0.2.0] - 2026-12-22
 
 ### Upgrading from 0.1.0

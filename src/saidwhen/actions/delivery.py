@@ -796,7 +796,8 @@ def process_action(
 
     A reminder's id is returned in place of ``True`` when Reminders gave one.
     """
-    action_type = action.type
+    # Typed as ``str``: a value outside ``ActionType`` must still write nothing.
+    action_type: str = action.type
     if action_type == "calendar_event":
         return create_calendar_event(action, dry_run=dry_run, event_id=event_id)
     if action_type in ("reminder", "todo"):

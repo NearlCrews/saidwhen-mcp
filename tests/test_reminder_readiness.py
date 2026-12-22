@@ -143,3 +143,14 @@ def test_probe_asks_once_and_reads_only_the_exit_status(monkeypatch, outcome, ex
 
     assert len(calls) == 1
     assert calls[0][1:] == ["-e", action_delivery._REMINDERS_PROBE_SCRIPT]
+
+
+def test_an_unknown_action_type_writes_nothing(monkeypatch, capsys):
+    def _refuse(*_args, **_kwargs):
+        raise AssertionError("an unknown action type reached a sink")
+
+    monkeypatch.setattr(action_delivery, "create_calendar_event", _refuse)
+    monkeypatch.setattr(action_delivery, "create_reminder", _refuse)
+
+    assert action_delivery.process_action(make_action(type="payment")) is False
+    assert "Unknown or missing action type" in capsys.readouterr().err

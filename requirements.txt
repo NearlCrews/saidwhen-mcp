@@ -2,20 +2,20 @@
 # remains fully supported on Intel Macs; semantic indexing is unavailable
 # there unless LanceDB is built locally from source.
 lancedb==0.42.1; sys_platform != "darwin" or platform_machine != "x86_64"
-pyarrow==26.0.1
-openai==3.68.0
+pyarrow==27.0.0
+openai==3.74.1
 httpx2==2.18.1
-mcp==2.3.0
+mcp==2.4.0
 pydantic==2.14.4
 python-dotenv==1.2.4
 # Reads address-book phone numbers into E.164, offline (IMSG_DEFAULT_REGION).
-phonenumbers==9.0.45
+phonenumbers==9.0.46
 # Ship IANA tzdata on platforms that don't include it (Linux containers,
 # Windows). macOS already has /usr/share/zoneinfo.
 tzdata==2026.6; sys_platform != "darwin"
 # Google People + Calendar APIs.
 google-api-python-client==2.204.1
-google-auth==2.63.5
-google-auth-oauthlib==1.5.0
+google-auth==2.63.7
+google-auth-oauthlib==1.6.0
 google-auth-httplib2==0.4.4
 httplib2==0.32.1
