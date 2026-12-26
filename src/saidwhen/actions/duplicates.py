@@ -92,7 +92,8 @@ def _title_tokens(title: str) -> frozenset[str]:
     return frozenset(
         token
         for token in _TITLE_TOKEN_RE.findall(title.casefold())
-        if len(token) > 2 and token not in _TITLE_STOPWORDS
+        if (len(token) > 2 or (len(token) >= 2 and not token.isascii()))
+        and token not in _TITLE_STOPWORDS
     )
 
 

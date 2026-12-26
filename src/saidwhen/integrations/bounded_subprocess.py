@@ -51,37 +51,57 @@ class ProcessResult:
     stderr: bytes
 
 
+def _group_has_live_members(pid: int) -> bool:
+    """Return whether process group ``pid`` still has at least one non-zombie member."""
+    try:
+        os.killpg(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        # On macOS, killpg(pid, 0) raises EPERM once the group's only remaining
+        # member is the unreaped zombie leader.
+        return False
+    except OSError:
+        return False
+    return True
+
+
 def _signal_group(process: subprocess.Popen[bytes], signum: signal.Signals) -> bool:
-    """Signal the child's whole process group; ``False`` when no member is left."""
+    """Signal the child's whole process group; ``False`` when no live member is left."""
     try:
         os.killpg(process.pid, signum)
     except ProcessLookupError:
         return False
+    except PermissionError:
+        return False
     except OSError:
-        # macOS refuses a group whose only member is an unreaped zombie.
         with contextlib.suppress(OSError):
             process.send_signal(signum)
+        return _group_has_live_members(process.pid)
     return True
 
 
 def _stop_process(process: subprocess.Popen[bytes]) -> None:
     """Stop the child's process group: SIGTERM, up to one second, then SIGKILL.
 
-    The child itself may already have exited while a process it started still
-    runs, so the group is signalled either way. A group keeps its number for
-    as long as it has a member, but once it is empty and the child is reaped
-    the number could be reused. Both signals are therefore sent without delay,
-    and the second only when the first found somebody.
+    ``process`` is kept unreaped until signalling finishes so the kernel cannot
+    recycle ``process.pid`` to an unrelated process before ``SIGKILL`` runs,
+    and spawned grandchildren get up to one second to exit cleanly on ``SIGTERM``
+    even if the group leader exits immediately.
     """
-    if not _signal_group(process, signal.SIGTERM):
-        return
-    with contextlib.suppress(subprocess.TimeoutExpired):
-        process.wait(timeout=1)
-    _signal_group(process, signal.SIGKILL)
-    # SIGKILL should make this wait short. It is still time-bounded so a
-    # kernel/filesystem anomaly cannot hang sync.
-    with contextlib.suppress(subprocess.TimeoutExpired):
-        process.wait(timeout=1)
+    try:
+        if _signal_group(process, signal.SIGTERM):
+            grace_deadline = time.monotonic() + 1.0
+            while _group_has_live_members(process.pid):
+                if time.monotonic() >= grace_deadline:
+                    _signal_group(process, signal.SIGKILL)
+                    break
+                time.sleep(0.01)
+    finally:
+        # Reap the leader on every path so Popen never leaks a zombie or
+        # emits ResourceWarning; time-bounded in case of kernel D-state wait.
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            process.wait(timeout=1)
 
 
 def _validate_run_arguments(argv: list[str], timeout: float, max_output_bytes: int) -> None:
@@ -152,15 +172,19 @@ def run(argv: list[str], *, timeout: float, max_output_bytes: int) -> ProcessRes
     """
     _validate_run_arguments(argv, timeout, max_output_bytes)
 
-    process = subprocess.Popen(
-        argv,
-        env=minimal_child_env(),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        start_new_session=True,
-    )
     selector = selectors.DefaultSelector()
+    try:
+        process = subprocess.Popen(
+            argv,
+            env=minimal_child_env(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+    except BaseException:
+        selector.close()
+        raise
     output = _OutputPump(selector, max_output_bytes)
     deadline = time.monotonic() + timeout
     try:
@@ -171,10 +195,6 @@ def run(argv: list[str], *, timeout: float, max_output_bytes: int) -> ProcessRes
             if remaining <= 0:
                 raise ProcessTimeoutError("subprocess exceeded its timeout")
             events = selector.select(min(remaining, 0.25))
-            if not events and process.poll() is not None:
-                # One final nonblocking pass drains pipe data written just
-                # before child exit; subsequent EOF events unregister them.
-                events = selector.select(0)
             for key, _mask in events:
                 output.read(key)
 

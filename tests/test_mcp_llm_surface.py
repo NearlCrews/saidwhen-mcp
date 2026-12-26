@@ -77,6 +77,7 @@ def test_every_tool_is_self_describing_for_small_models():
         ("list_contacts", {"resolve_contact"}),
         ("list_conversations", {"get_conversation", "search_messages"}),
         ("conversation_stats", {"get_conversation", "resolve_contact"}),
+        ("find_unreplied", {"get_conversation"}),
     ],
 )
 def test_descriptions_name_the_sibling_to_use_instead(tool, siblings):

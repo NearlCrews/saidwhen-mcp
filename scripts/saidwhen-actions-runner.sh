@@ -29,4 +29,7 @@ case "$gate_status" in
         ;;
 esac
 
+if [ "$#" -eq 0 ]; then
+    export IMSG_SCHEDULED_RUN=1
+fi
 exec "$ENTRY" --live "$@"

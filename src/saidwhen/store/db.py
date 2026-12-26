@@ -22,6 +22,7 @@ import time as _time
 import unicodedata as _unicodedata
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import closing as _closing
+from contextlib import suppress as _suppress
 from datetime import datetime as _datetime
 from pathlib import Path
 from typing import Any, TypeVar
@@ -32,6 +33,8 @@ from saidwhen.store import message_types, typedstream
 
 # Thread-local connection cache; sqlite3 connections can't cross threads.
 _local = _threading.local()
+_open_conns_lock = _threading.Lock()
+_open_conns: set[sqlite3.Connection] = set()
 
 # FTS5 parses ``check-in`` / ``re: dinner`` as column filters, so ordinary
 # punctuation surfaces as "no such column". Store-damage errors such as
@@ -57,11 +60,27 @@ def close_conn() -> None:
     """Close and forget the mirror connection owned by the current thread."""
     conn = getattr(_local, "conn", None)
     if conn is not None:
+        with _open_conns_lock:
+            _open_conns.discard(conn)
         try:
             conn.close()
         finally:
             _local.conn = None
             _local.db_path = None
+
+
+def close_all_conns() -> None:
+    """Close and forget mirror connections opened across all threads."""
+    with _open_conns_lock:
+        conns = list(_open_conns)
+        _open_conns.clear()
+    _local.conn = None
+    _local.db_path = None
+    for conn in conns:
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
 
 
 def put_integration_state(
@@ -78,7 +97,7 @@ def put_integration_state(
         "updated_unix=excluded.updated_unix",
         (
             key,
-            _json.dumps(value, sort_keys=True),
+            _json.dumps(value, sort_keys=True, allow_nan=False),
             _time.time() if updated_unix is None else updated_unix,
         ),
     )
@@ -152,6 +171,8 @@ def get_conn(db_path: Path | None = None) -> sqlite3.Connection:
             if cached_path == db_path:
                 conn.execute("SELECT 1")
                 return conn
+            with _open_conns_lock:
+                _open_conns.discard(conn)
             conn.close()
         except sqlite3.Error as error:
             # Dead connection (lock timeout, interrupted write, etc.).
@@ -160,6 +181,8 @@ def get_conn(db_path: Path | None = None) -> sqlite3.Connection:
                 f"[db] cached connection dropped ({type(error).__name__}); reopening",
                 file=_sys.stderr,
             )
+            with _open_conns_lock:
+                _open_conns.discard(conn)
             try:
                 conn.close()
             except sqlite3.Error:
@@ -171,6 +194,7 @@ def get_conn(db_path: Path | None = None) -> sqlite3.Connection:
     siblings = (
         db_path.parent / f"{db_path.name}-wal",
         db_path.parent / f"{db_path.name}-shm",
+        db_path.parent / f"{db_path.name}-journal",
     )
 
     def harden() -> None:
@@ -191,7 +215,11 @@ def get_conn(db_path: Path | None = None) -> sqlite3.Connection:
     # only ``PRAGMA busy_timeout`` after connecting leaves those first writes
     # on sqlite3's shorter default timeout.
     timeout_seconds = config.SQLITE_BUSY_TIMEOUT_MS / 1000
-    conn = sqlite3.connect(str(db_path), timeout=timeout_seconds)
+    # Each thread still owns its own connection through ``_local``; allowing
+    # shutdown cleanup (``close_all_conns``) from the main thread prevents
+    # worker-thread connections from leaking when an async server exits.
+    conn = sqlite3.connect(str(db_path), timeout=timeout_seconds, check_same_thread=False)
+    wal_entered = False
     try:
         conn.row_factory = sqlite3.Row
         # Unicode-aware casefold for contact queries; SQLite's own LOWER()
@@ -219,6 +247,7 @@ def get_conn(db_path: Path | None = None) -> sqlite3.Connection:
         # WAL = concurrent readers + a single writer; busy_timeout is generous
         # because Messages.app can hold write locks on chat.db during sync.
         conn.execute("PRAGMA journal_mode=WAL")
+        wal_entered = True
         harden()
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA temp_store=MEMORY")
@@ -230,10 +259,14 @@ def get_conn(db_path: Path | None = None) -> sqlite3.Connection:
         _run_migrations(conn)
     except BaseException:
         conn.close()
-        harden()
+        if wal_entered:
+            with _suppress(OSError, config.PrivateFileError):
+                harden()
         raise
     # SQLite WAL mode creates -wal/-shm siblings; harden them too.
     harden()
+    with _open_conns_lock:
+        _open_conns.add(conn)
     _local.conn = conn
     _local.db_path = db_path
     return conn
@@ -411,11 +444,14 @@ def _migrate_v2_fts_tokenizer(conn: sqlite3.Connection) -> None:
         conn.execute(s)
 
 
-def _split_handles(participants_str: str) -> list[str]:
+def split_handles(participants_str: str) -> list[str]:
     """Split a comma-joined participants string into stripped, non-empty handles."""
     if not participants_str:
         return []
     return [h for h in (p.strip() for p in participants_str.split(",")) if h]
+
+
+_split_handles = split_handles
 
 
 _T = TypeVar("_T")
@@ -431,9 +467,12 @@ def batched(items: list[_T], size: int | None = None) -> Iterator[list[_T]]:
         yield items[start : start + step]
 
 
-def _sql_placeholders(seq: Collection[object]) -> str:
+def sql_placeholders(seq: Collection[object]) -> str:
     """Return ``?,?,?`` placeholders for use in ``WHERE x IN (...)`` clauses."""
     return ",".join("?" for _ in seq)
+
+
+_sql_placeholders = sql_placeholders
 
 
 # Longest value list bound one ``?`` per value. It stays under SQLite's
@@ -1644,13 +1683,19 @@ def upsert_contacts(
     none is offered) and either a real name, which an upsert never replaces,
     or a placeholder that the offered name would not replace either.
     """
+    stored_rows = conn.execute(
+        f"SELECT address,handle_id,{named_contact_sql()} AS named,"
+        "display_name IS NOT NULL AS has_name FROM contacts LIMIT ?",
+        (config.MIRROR_CONTACT_MAX_ROWS + 1,),
+    ).fetchall()
+    if len(stored_rows) > config.MIRROR_CONTACT_MAX_ROWS:
+        raise RuntimeError("contact snapshot exceeds the mirror contact row limit")
     stored = {
         row["address"]: (row["handle_id"], bool(row["named"]), bool(row["has_name"]))
-        for row in conn.execute(
-            f"SELECT address,handle_id,{named_contact_sql()} AS named,"
-            "display_name IS NOT NULL AS has_name FROM contacts LIMIT ?",
-            (config.MIRROR_CONTACT_MAX_ROWS + 1,),
-        )
+        for row in stored_rows
+    }
+    handle_owners = {
+        row["handle_id"]: row["address"] for row in stored_rows if row["handle_id"] is not None
     }
     # Handle IDs an upsert below may have taken away from another address,
     # whose stored row is then no longer what was read.
@@ -1661,16 +1706,20 @@ def upsert_contacts(
             stored_handle_id, named, has_name = state
             same_handle = handle_id is None or (
                 type(handle_id) is int
-                and handle_id == stored_handle_id
+                and stored_handle_id is not None
+                and handle_id >= stored_handle_id
                 and handle_id not in moved_handle_ids
+                and handle_owners.get(handle_id) in (None, address)
             )
             offers_no_name = (display_name or "").strip() in ("", address)
             if same_handle and (named or (has_name and offers_no_name)):
                 continue
         upsert_contact(conn, address, display_name, handle_id)
-        stored.pop(address.strip(), None)
+        stripped = address.strip()
+        stored.pop(stripped, None)
         if handle_id is not None:
             moved_handle_ids.add(handle_id)
+            handle_owners[handle_id] = stripped
 
 
 def upsert_chat(
@@ -1808,9 +1857,7 @@ def upsert_chunks(conn: sqlite3.Connection, chunks: list[dict[str, Any]]) -> int
     """
     if not chunks:
         return 0
-    before = conn.total_changes
-    conn.executemany(_UPSERT_CHUNK_SQL, chunks)
-    return conn.total_changes - before
+    return max(0, conn.executemany(_UPSERT_CHUNK_SQL, chunks).rowcount)
 
 
 def queue_vector_deletions(conn: sqlite3.Connection, chunk_ids: Collection[str]) -> None:
@@ -2013,11 +2060,14 @@ def fold_name(value: str) -> str:
             # U+FE0F); kept, one would survive on its own as a word.
             if ch not in _NAME_APOSTROPHES and not "\ufe00" <= ch <= "\ufe0f"
         )
-    return " ".join(folded.split()) or value.strip().casefold()
+    return " ".join(folded.split()) or " ".join(value.split()).casefold()
 
 
 _PHONE_RE = _re.compile(r"\D")
 _ASCII_LETTER_RE = _re.compile(r"[A-Za-z]")
+_PHONE_EXTENSION_RE = _re.compile(
+    r"(?i)(?:[,;]+\s*\d+|(?:\bext\.?|\bextension|#|\bx)\s*\d+)(?=\s*(?:\([^)]*\)|\b[A-Za-z]+\b)?\s*$)"
+)
 # Fewest digits treated as a phone number; shorter values are service codes.
 PHONE_MIN_DIGITS = 7
 # Longest text handed to the phone parser. A real number with its formatting
@@ -2095,6 +2145,7 @@ def _parse_phone(text: str, region: str) -> str | None:
     # ("555-123-4567 cell") is removed first instead of adding digits. The
     # regex only spares most numbers the slower library check.
     if _ASCII_LETTER_RE.search(text) and phonenumbers.is_alpha_number(text):
+        text = _PHONE_EXTENSION_RE.sub("", text)
         text = _ASCII_LETTER_RE.sub("", text)
     candidates = [text]
     candidates.extend(
@@ -2157,12 +2208,15 @@ class ProviderSnapshot:
         The fallback reports no record IDs, emails, or nicknames: every phone
         becomes its own record and the snapshot is not ``complete``.
         """
-        cards = []
+        by_key: dict[str, str] = {}
         for phone, raw_name in names.items():
             name = raw_name.strip()
             if name:
-                key = address_key(phone)
-                cards.append(ContactCard(key=f"apple:{key}", name=name, addresses=(key,)))
+                by_key[address_key(phone)] = name
+        cards = [
+            ContactCard(key=f"apple:{key}", name=name, addresses=(key,))
+            for key, name in by_key.items()
+        ]
         return cls(tuple(cards), ok=True, complete=False)
 
     @property
@@ -2253,10 +2307,11 @@ def _google_contact_card(person: dict[str, Any]) -> ContactCard | None:
     aliases = [
         _google_contact_text(value.get("value", ""), field="nickname") for value in nicknames
     ]
+    fallback_key = f"{min(addresses)}:{fold_name(name) or name.casefold()}"
     return ContactCard(
         # Every real People record has a resourceName; without one the record
-        # is still one person, keyed by its lowest address.
-        key=f"google:{resource_name or min(addresses)}",
+        # is still one person, keyed by its lowest address and folded name.
+        key=f"google:{resource_name or fallback_key}",
         name=name,
         addresses=tuple(dict.fromkeys(addresses)),
         nicknames=tuple(dict.fromkeys(alias for alias in aliases if alias)),
@@ -2351,7 +2406,8 @@ tell application "Contacts"
             end repeat
         end try
     end repeat
-    return resultList
+    set AppleScript's text item delimiters to linefeed
+    return resultList as text
 end tell
 """
 _OSASCRIPT = "/usr/bin/osascript"
@@ -2359,6 +2415,7 @@ _APPLE_ADDRESSBOOK_ROOT = Path("~/Library/Application Support/AddressBook/Source
 _APPLE_ADDRESSBOOK_DB_GLOB = "AddressBook-v*.abcddb"
 _APPLE_CONTACT_DB_MAX_FILES = 256
 _APPLE_CONTACT_SEPARATOR_RE = _re.compile(r",\s+(?=[+(\d])")
+_APPLE_CONTACT_LINE_SEPARATOR_RE = _re.compile(r"\r?\n")
 
 
 def _bounded_contact_text(value: str, *, field: str) -> str:
@@ -2405,11 +2462,16 @@ def _parse_applescript_contact_list(output: str) -> dict[str, str]:
     if not output:
         return contacts
 
-    # Split on ", " only when followed by a phone-number start character.
-    # Iteration avoids a delimiter bomb allocating a second huge list.
+    # Current AppleScript output joins items with linefeeds so commas inside a
+    # name never split an entry; legacy single-line comma lists still parse.
+    separator = (
+        _APPLE_CONTACT_LINE_SEPARATOR_RE
+        if ("\n" in output or "\r" in output)
+        else _APPLE_CONTACT_SEPARATOR_RE
+    )
     for item in _iter_bounded_applescript_items(
         output,
-        separator=_APPLE_CONTACT_SEPARATOR_RE,
+        separator=separator,
         max_items=_PROVIDER_CONTACT_MAX_ITEMS,
     ):
         if len(item.encode("utf-8")) > 2 * _PROVIDER_CONTACT_FIELD_MAX_BYTES + 1:
@@ -2632,10 +2694,11 @@ def _load_apple_contacts() -> ProviderSnapshot:
     macOS versions where the known AddressBook schema is unavailable; it
     reports phone numbers and names only, with no record IDs or nicknames.
     """
-    if _APPLE_ADDRESSBOOK_ROOT.exists():
-        cards: dict[str, ContactCard] = {}
-        remaining_rows = _PROVIDER_CONTACT_MAX_ITEMS
-        try:
+    cards: dict[str, ContactCard] = {}
+    remaining_rows = _PROVIDER_CONTACT_MAX_ITEMS
+    discovered: list[Path] = []
+    try:
+        if _APPLE_ADDRESSBOOK_ROOT.exists():
             discovered = _addressbook_databases()
             for db_path in discovered:
                 source_cards, rows_read = _read_abcddb_snapshot(
@@ -2656,15 +2719,15 @@ def _load_apple_contacts() -> ProviderSnapshot:
                         )
                     )
                 remaining_rows -= rows_read
-        except (OSError, RuntimeError, TypeError, ValueError, sqlite3.Error) as e:
-            print(
-                f"Warning: direct AddressBook load failed ({type(e).__name__}); "
-                "using bounded Contacts fallback",
-                file=_sys.stderr,
-            )
-        else:
-            if discovered:
-                return ProviderSnapshot(tuple(cards.values()), ok=True)
+    except (OSError, RuntimeError, TypeError, ValueError, sqlite3.Error) as e:
+        print(
+            f"Warning: direct AddressBook load failed ({type(e).__name__}); "
+            "using bounded Contacts fallback",
+            file=_sys.stderr,
+        )
+    else:
+        if discovered:
+            return ProviderSnapshot(tuple(cards.values()), ok=True)
 
     try:
         returncode, stdout = _run_osascript_bounded(
@@ -3022,7 +3085,11 @@ def _store_provider_names(
             (source, nickname_source),
         )
 
-    def alias_rows() -> Iterator[dict[str, object]]:
+    # If any address of a planned card already carries an unambiguous held key
+    # from the unreadable provider, keep the whole card under that key so a
+    # newly added phone/email on the card does not split the person in two.
+    group_held_keys: dict[str, set[str]] = {}
+    if held_person_keys:
         for address, aliases in planned.items():
             if aliases.shared:
                 continue
@@ -3032,10 +3099,28 @@ def _store_provider_names(
             ]
             for mirror_address in mirror_addresses.get(address, ()):
                 for alias_source, alias in named:
+                    held = held_person_keys.get((mirror_address, alias, alias_source))
+                    if held is not None:
+                        group_held_keys.setdefault(aliases.person_key, set()).add(held)
+
+    def alias_rows() -> Iterator[dict[str, object]]:
+        for address, aliases in planned.items():
+            if aliases.shared:
+                continue
+            group_held = group_held_keys.get(aliases.person_key, set())
+            fallback_person_key = (
+                next(iter(group_held)) if len(group_held) == 1 else aliases.person_key
+            )
+            named = [
+                (source, aliases.name),
+                *((nickname_source, nickname) for nickname in aliases.nicknames),
+            ]
+            for mirror_address in mirror_addresses.get(address, ()):
+                for alias_source, alias in named:
                     if not alias or alias == mirror_address:
                         continue
                     person_key = held_person_keys.get(
-                        (mirror_address, alias, alias_source), aliases.person_key
+                        (mirror_address, alias, alias_source), fallback_person_key
                     )
                     yield _alias_row(mirror_address, alias, alias_source, person_key, now)
 
@@ -3272,7 +3357,7 @@ def refresh_contact_names(
             print(
                 f"Warning: contact refresh not applied: it would remove the name from "
                 f"{cleared} of {named} named contacts (limit {threshold}). "
-                "Run saidwhen-sync --refresh-names to apply it.",
+                "Run .venv/bin/saidwhen-sync --refresh-names to apply it.",
                 file=_sys.stderr,
             )
             return 0

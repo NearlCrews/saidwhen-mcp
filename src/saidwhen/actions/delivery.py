@@ -25,7 +25,7 @@ from typing import Any
 from googleapiclient.errors import HttpError
 
 from saidwhen import config
-from saidwhen.actions.extraction import Action, _calendar_event_datetimes
+from saidwhen.actions.extraction import Action, _calendar_event_datetimes, _parse_action_date
 from saidwhen.actions.ledger import _unclaimed_reminder
 from saidwhen.actions.text import (
     _UNTRUSTED_NOTE_PREFIX,
@@ -74,15 +74,20 @@ on run argv
             set props to {name:theTitle, body:theNotes, priority:(thePriority as integer)}
             if dueYear is not "" then
                 set dueDate to current date
+                set hours of dueDate to 12
+                set minutes of dueDate to 0
+                set seconds of dueDate to 0
                 set day of dueDate to 1
                 set year of dueDate to dueYear as integer
                 set month of dueDate to dueMonth as integer
                 set day of dueDate to dueDay as integer
                 if dueSeconds is "" then
-                    set time of dueDate to 0
                     set props to props & {allday due date:dueDate}
                 else
-                    set time of dueDate to dueSeconds as integer
+                    set totalSecs to dueSeconds as integer
+                    set hours of dueDate to (totalSecs div 3600)
+                    set minutes of dueDate to ((totalSecs mod 3600) div 60)
+                    set seconds of dueDate to (totalSecs mod 60)
                     set props to props & {due date:dueDate}
                 end if
             end if
@@ -211,7 +216,8 @@ def _action_excerpt_and_backref(trigger_rowid: int | None) -> tuple[str, str]:
     rows: list[dict[str, Any]] = [
         {
             "name": str(m.get("sender") or ""),
-            "is_from_me": m.get("sender") == "Me",
+            "handle": str(m.get("sender_handle") or ""),
+            "is_from_me": (bool(m["is_from_me"]) if "is_from_me" in m else m.get("sender") == "Me"),
             "text": str(m.get("text") or ""),
             "date_unix": float(m.get("date_unix") or 0.0),
         }
@@ -220,6 +226,7 @@ def _action_excerpt_and_backref(trigger_rowid: int | None) -> tuple[str, str]:
     rows.append(
         {
             "name": _display_sender(str(trigger["sender_handle"] or "")),
+            "handle": str(trigger["sender_handle"] or ""),
             "is_from_me": bool(trigger["is_from_me"]),
             "text": str(trigger["text"] or ""),
             "date_unix": trigger_ts,
@@ -233,6 +240,8 @@ def _action_excerpt_and_backref(trigger_rowid: int | None) -> tuple[str, str]:
             name = "Me"
         else:
             name = _sanitize_origin_component(message["name"], max_len=40) or "Unknown"
+            if name.casefold() == "me":
+                name = _sanitize_origin_component(message["handle"], max_len=40) or "Unknown"
         text = config.sanitize_untrusted_display(
             message["text"],
             max_chars=200,
@@ -534,7 +543,7 @@ def _reminder_content(action: Action) -> _ReminderContent:
     due_day: date_type | None = None
     due_seconds: int | None = None
     if action.date:
-        due_day = config.parse_calendar_date(action.date)
+        due_day = _parse_action_date(action.date)
         if action.time:
             wall_time = config.parse_naive_datetime(f"{action.date} {action.time}")
             # Both helpers read a due time in this Mac's own zone, which can
@@ -710,7 +719,7 @@ def _remindctl_argv(
     if priority != "none":
         cmd.extend(["--priority", priority])
     cmd.extend(["--location", geofence, "--radius", str(config.ACTION_GEOFENCE_RADIUS_METERS)])
-    if list_name:
+    if list_name and not list_name.startswith("-"):
         cmd.extend(["--list", list_name])
     return cmd
 

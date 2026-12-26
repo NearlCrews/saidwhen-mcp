@@ -29,12 +29,12 @@ import httpx2
 
 from saidwhen import config
 
-# The SDK default is ten minutes and retries timeouts twice. That is far too
-# long for a scheduled scanner processing several bursts serially. Keep the
-# SDK's bounded exponential retry behavior, but put a practical ceiling on
-# each attempt.
+# The SDK default is ten minutes and two automatic retries. Callers here manage
+# their own per-run wall-clock and request budgets (rescheduling across runs
+# rather than retrying inside the SDK), so put a practical ceiling on each
+# attempt and default SDK-level retries to zero.
 OPENAI_TIMEOUT_SECONDS = 45.0
-OPENAI_MAX_RETRIES = 2
+OPENAI_MAX_RETRIES = 0
 OPENAI_MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 OPENAI_BASE_URL = "https://api.openai.com/v1"
 
@@ -159,12 +159,17 @@ def get_openai_client() -> Any:
     if not key or not key.strip():
         return None
     try:
+        from openai import OpenAIError
+    except ImportError:
+        print("  openai SDK not installed", file=sys.stderr)
+        return None
+    try:
         _embed_client = _make_client(key)
     except ImportError:
         print("  openai SDK not installed", file=sys.stderr)
         return None
-    except (OSError, ValueError) as error:
-        # OSError: the CA bundle the environment names cannot be read.
+    except (OSError, ValueError, httpx2.HTTPError, httpx2.InvalidURL, OpenAIError) as error:
+        # OSError: unreadable CA bundle; InvalidURL/OpenAIError: bad proxy or env config.
         print(
             f"  OpenAI client configuration error ({type(error).__name__})",
             file=sys.stderr,
@@ -177,11 +182,11 @@ def get_completion_backend() -> CompletionBackend | None:
     """Return the shared OpenAI client paired with the extraction model.
 
     Returns ``None`` when ``OPENAI_API_KEY`` is not set so callers can
-    skip action extraction without raising. Result is module-cached, so
-    repeat calls are free.
+    skip action extraction without raising. Non-None results are module-cached,
+    so repeat calls are free.
     """
     global _completion_backend, _completion_backend_cached
-    if _completion_backend_cached:
+    if _completion_backend_cached and _completion_backend is not None:
         return _completion_backend
     try:
         model = config.ACTION_EXTRACTION_MODEL.strip()
@@ -197,7 +202,7 @@ def get_completion_backend() -> CompletionBackend | None:
             file=sys.stderr,
         )
         _completion_backend = None
-    _completion_backend_cached = True
+    _completion_backend_cached = _completion_backend is not None
     return _completion_backend
 
 

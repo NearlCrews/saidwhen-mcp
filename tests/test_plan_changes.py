@@ -256,6 +256,7 @@ def _fake_backend(monkeypatch, content: str) -> dict:
     client = SimpleNamespace(responses=_Responses())
     client.with_options = lambda **_: client
     backend = SimpleNamespace(client=client, model="gpt-test")
+    monkeypatch.setattr(action_scanner.config, "ACTIONS_ENABLED", True)
     monkeypatch.setattr(action_scanner.openai_client, "get_completion_backend", lambda: backend)
     return calls
 

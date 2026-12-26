@@ -69,15 +69,19 @@ def _try_direct(chat_db: Path) -> sqlite3.Connection | None:
     while Messages.app is running. A read-only SQLite connection never takes
     a write lock, and the timeout handles a brief checkpoint lock.
     """
-    if not chat_db.exists():
-        return None
     conn: sqlite3.Connection | None = None
     try:
+        if not chat_db.exists():
+            return None
         # ``as_uri`` percent-encodes ``?``, ``#``, spaces, and non-ASCII path
         # characters so SQLite cannot misinterpret a valid filename as URI
         # query syntax.
         uri = chat_db.resolve().as_uri() + "?mode=ro"
-        conn = sqlite3.connect(uri, uri=True, timeout=30)
+        conn = sqlite3.connect(
+            uri,
+            uri=True,
+            timeout=config.SQLITE_BUSY_TIMEOUT_MS / 1000,
+        )
         conn.row_factory = sqlite3.Row
         conn.execute(f"PRAGMA busy_timeout={config.SQLITE_BUSY_TIMEOUT_MS}")
         conn.execute("SELECT 1 FROM message LIMIT 1")
@@ -306,10 +310,14 @@ def fetch_chats_direct(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     return chats
 
 
-# Runs of 4+ printable characters: ASCII (space through tilde) plus the
-# non-control BMP range (NBSP U+00A0 through U+FFFF).
-_PRINTABLE_RUN_RE = re.compile(r"[\x20-\x7e -￿]{4,}")
-_LEADING_NON_WORD_RE = re.compile(r"^[^a-zA-Z0-9À-￿\"']+")
+# Runs of 4+ printable characters: ASCII (space through tilde) plus
+# non-control BMP/supplementary Unicode (excluding surrogates and U+FFFC).
+_PRINTABLE_RUN_RE = re.compile(
+    r"[\x20-\x7e\xa0-\ud7ff\ue000-\ufffb\ufffd-\uffff\U00010000-\U0010ffff]{4,}"
+)
+_LEADING_NON_WORD_RE = re.compile(
+    r"^[^a-zA-Z0-9\xc0-\ud7ff\ue000-\ufffb\ufffd-\uffff\U00010000-\U0010ffff\"']+"
+)
 _SOURCE_TEXT_TRUNCATION_MARKER = (
     "\n[message truncated: source text exceeded configured character limit]"
 )
@@ -390,26 +398,28 @@ _REACTION_PARENT_TEXT_CHARS = 80
 
 
 def _reaction_parent_lookup_guid(value: object) -> str:
-    """Normalize Apple's optional ``p:N/`` association prefix for lookup."""
+    """Normalize Apple's optional ``p:N/`` or ``bp:`` association prefix for lookup."""
     raw = str(value or "")
     _, separator, suffix = raw.rpartition("/")
-    return suffix if separator and suffix else raw
+    candidate = suffix if separator and suffix else raw
+    return candidate.removeprefix("bp:")
 
 
 def _extract_custom_reaction(text: object) -> str | None:
-    """Extract the custom emoji from Apple's reaction description."""
-    raw = str(text or "")
-    marker_start = raw.find("Reacted ")
-    if marker_start >= 0:
-        start = marker_start + len("Reacted ")
-        end = raw.find(" to ", start)
-        if end > start:
-            candidate = config.sanitize_untrusted_display(
-                raw[start:end],
-                max_chars=16,
-            )
-            if candidate:
-                return candidate
+    """Extract the custom emoji from Apple's reaction or removal description."""
+    raw = str(text or "")[:256]
+    for prefix, delimiter in (("Reacted ", " to "), ("Removed ", " from ")):
+        marker_start = raw.find(prefix)
+        if marker_start >= 0:
+            start = marker_start + len(prefix)
+            end = raw.find(delimiter, start)
+            if end > start:
+                candidate = config.sanitize_untrusted_display(
+                    raw[start:end],
+                    max_chars=16,
+                )
+                if candidate and ")" not in candidate:
+                    return candidate
     return None
 
 
@@ -563,11 +573,13 @@ def _iter_unsettled_rowids(
             if (date_unix := _source_date_unix(row[1])) is not None
             and not _is_purged(date_unix, purge_cutoff)
         ]
+        if not rowids:
+            continue
         settled = {
             int(row[0])
             for row in mirror.execute(
                 "SELECT rowid FROM messages WHERE chat_id IS NOT NULL "
-                f"AND rowid IN ({db._sql_placeholders(rowids)})",
+                f"AND rowid IN ({db.sql_placeholders(rowids)})",
                 rowids,
             )
         }
@@ -660,7 +672,8 @@ def _revision_scan_floor_rowid(
         (window_start,),
     ).fetchone()[0]
     if floor is None:
-        return since_rowid + 1
+        max_mirrored = mirror.execute("SELECT MAX(rowid) FROM messages").fetchone()[0]
+        return 1 if max_mirrored is None else min(int(max_mirrored) + 1, since_rowid + 1)
     return min(int(floor), since_rowid + 1)
 
 
@@ -817,15 +830,16 @@ def _is_purged(date_unix: float, purge_cutoff: float) -> bool:
 def _source_date_unix(date_apple: object) -> float | None:
     """Convert a source ``message.date``; ``None`` when Python cannot render it.
 
-    A missing or zero date is the Apple epoch, and a value outside what
+    A missing or zero date is the Unix epoch (``0.0``), and a value outside what
     ``datetime`` can represent is rejected instead of crashing a later chunk
     rebuild or purge.
     """
+    if isinstance(date_apple, bool):
+        return None
     if date_apple is None or date_apple == 0:
         return 0.0
     if (
-        isinstance(date_apple, bool)
-        or not isinstance(date_apple, (int, float))
+        not isinstance(date_apple, (int, float))
         or not math.isfinite(date_apple)
         or abs(date_apple) > 10**20
     ):
@@ -876,7 +890,9 @@ def _decode_direct_message_rows(
                 max_bytes=_DIRECT_MESSAGE_METADATA_MAX_BYTES,
             )
         text_blob = d.pop("text_blob")
-        d["text"] = _decode_source_body(text_blob, d.pop("attributedBody"))
+        raw_body = _decode_source_body(text_blob, d.pop("attributedBody"))
+        d["_parent_quote_text"] = raw_body[: 2 * _REACTION_PARENT_TEXT_CHARS]
+        d["text"] = raw_body
         if d.pop("text_truncated", 0):
             d["text"] += _SOURCE_TEXT_TRUNCATION_MARKER
 
@@ -996,9 +1012,19 @@ def _finalize_direct_message_batch(
     Removed rows are reported to ``dropped`` (see :class:`_DroppedSourceRows`
     for why the watermark may pass them).
     """
-    # Prefer the selected row over the parent lookup when both are present.
+    # Prefer the selected row's pre-marker body over the parent lookup when
+    # both are present, matching cross-batch reaction parent quotes.
     parent_by_guid = dict(fetched_parents)
-    parent_by_guid.update({d["guid"]: d for d in decoded if d.get("guid")})
+    for d in decoded:
+        quote_text = d.pop("_parent_quote_text", None)
+        if d.get("guid"):
+            parent_by_guid[d["guid"]] = {
+                "text": d.get("text") if quote_text is None else quote_text,
+                "date_unix": d["date_unix"],
+                "date_retracted": d.get("date_retracted"),
+                "_raw_quote": quote_text,
+            }
+            d["_raw_parent_quote"] = quote_text
     # A quote would bring back text that was unsent or purged.
     parent_by_guid = {
         guid: parent
@@ -1010,18 +1036,22 @@ def _finalize_direct_message_batch(
         rendered = _render_reaction(d, parent_by_guid)
         if rendered is not None:
             d["text"] = rendered
+            d.pop("_raw_parent_quote", None)
         elif d.get("associated_message_guid") and message_types.is_tapback_type(
             d.get("associated_message_type")
         ):
             # Unknown values inside Apple's reserved reaction range are
             # metadata, not searchable/actionable message content.
+            d.pop("_raw_parent_quote", None)
             if dropped is not None:
                 dropped.observe(d)
             continue
         if d.get("text") and str(d["text"]).strip():
             result.append(d)
-        elif dropped is not None:
-            dropped.observe(d)
+        else:
+            d.pop("_raw_parent_quote", None)
+            if dropped is not None:
+                dropped.observe(d)
     return result
 
 
@@ -1884,11 +1914,13 @@ def embed_and_upsert(conn: sqlite3.Connection, *, force_fts_rebuild: bool = Fals
 
     if not config.OPENAI_API_KEY:
         print("  Semantic indexing enabled but OPENAI_API_KEY is unset")
+        _ensure_lance_fts_index(table, total=0, force_fts_rebuild=force_fts_rebuild)
         return 0
 
     rows = db.get_unembedded_chunks(conn, limit=config.EMBED_BATCH)
     if not rows:
         print("  No new chunks to embed")
+        _ensure_lance_fts_index(table, total=0, force_fts_rebuild=force_fts_rebuild)
         return 0
 
     _embedding_disclosure_if_needed()
@@ -1949,12 +1981,20 @@ def embed_and_upsert(conn: sqlite3.Connection, *, force_fts_rebuild: bool = Fals
         total += len(rows)
         rows = db.get_unembedded_chunks(conn, limit=config.EMBED_BATCH)
 
-    # Always ensure the FTS index exists — without it, hybrid/FTS search
-    # falls back to vector-only and the user gets degraded results without
-    # an obvious cause. Only do the (expensive) full rebuild when explicitly
-    # requested or after enough new chunks accumulate.
+    _ensure_lance_fts_index(table, total=total, force_fts_rebuild=force_fts_rebuild)
+    return total
+
+
+def _ensure_lance_fts_index(
+    table: Table,
+    *,
+    total: int,
+    force_fts_rebuild: bool,
+) -> None:
+    """Ensure the LanceDB FTS index exists, rebuilding when forced or above threshold."""
     has_fts = any(getattr(idx, "index_type", None) == "FTS" for idx in table.list_indices())
-    if force_fts_rebuild or total > _FTS_REBUILD_THRESHOLD or not has_fts:
+    needs_initial_fts = not has_fts and (total > 0 or table.count_rows() > 0)
+    if force_fts_rebuild or total >= _FTS_REBUILD_THRESHOLD or needs_initial_fts:
         action = "Creating" if not has_fts else "Rebuilding"
         print(f"  {action} FTS index ({total} new chunks)...")
         try:
@@ -1970,14 +2010,12 @@ def embed_and_upsert(conn: sqlite3.Connection, *, force_fts_rebuild: bool = Fals
             f"{_FTS_REBUILD_THRESHOLD} threshold, use --rebuild-fts to force)"
         )
 
-    return total
-
 
 def _create_fts_index(table: Table) -> None:
     """(Re)create the LanceDB full-text index on the ``text`` column.
 
-    Native (non-tantivy) engine with stemming + accent folding so queries
-    match across word forms ("meeting"/"meet") and accented characters.
+    Native (non-tantivy) engine with term positions, stemming, and accent
+    folding so phrase queries (``"wifi password"``) and word forms match.
     """
     # ``create_fts_index`` and its ``use_tantivy`` switch are deprecated in
     # LanceDB 0.36. Use the unified index API introduced before 0.34 so the
@@ -1986,7 +2024,7 @@ def _create_fts_index(table: Table) -> None:
 
     table.create_index(
         "text",
-        config=FTS(stem=True, ascii_folding=True),
+        config=FTS(with_position=True, stem=True, ascii_folding=True),
         replace=True,
     )
 
@@ -2054,10 +2092,12 @@ def _record_sync_success(
     source_conn: sqlite3.Connection,
 ) -> None:
     newest = mirror.execute(
-        "SELECT MAX(rowid) rowid,MAX(date_unix) date_unix FROM messages"
+        "SELECT (SELECT MAX(rowid) FROM messages) AS rowid,"
+        "(SELECT MAX(date_unix) FROM messages) AS date_unix"
     ).fetchone()
     source = source_conn.execute(
-        "SELECT MAX(ROWID) rowid,MAX(date) date_apple FROM message"
+        "SELECT (SELECT MAX(ROWID) FROM message) AS rowid,"
+        "(SELECT MAX(date) FROM message) AS date_apple"
     ).fetchone()
     status = {
         "status": "ok",
@@ -2068,7 +2108,7 @@ def _record_sync_success(
         # MAX() over a column holding a stray TEXT value returns that text;
         # an unrepresentable newest date is reported as unknown, not fatal.
         "source_newest_unix": (
-            _source_date_unix(source["date_apple"]) if source["date_apple"] else None
+            _source_date_unix(source["date_apple"]) if source["date_apple"] is not None else None
         ),
     }
     db.put_integration_state(mirror, "last_sync", status)
@@ -2137,6 +2177,47 @@ def reconcile_source_rows(
                     "refusing mass source deletion; rerun with --allow-mass-delete "
                     "after reviewing reconciliation"
                 )
+
+            deleted_guids = {
+                str(row[0])
+                for row in mirror.execute(f"SELECT m.guid {missing_rows} AND m.guid IS NOT NULL")
+            }
+            if deleted_guids:
+                unquoted_updates: list[tuple[str, int]] = []
+                unquoted_chats: set[int] = set()
+                unquoted_locations: list[tuple[int, float]] = []
+                for tapback in mirror.execute(
+                    "SELECT m.rowid,m.chat_id,m.date_unix,m.text,m.associated_message_guid "
+                    f"FROM messages m JOIN {temp_table} source ON source.rowid=m.rowid "
+                    f"WHERE {message_types.tapback_sql('m')}"
+                ):
+                    if (
+                        _reaction_parent_lookup_guid(tapback["associated_message_guid"])
+                        in deleted_guids
+                    ):
+                        stripped_text = _without_reaction_quote(tapback["text"] or "")
+                        if stripped_text != (tapback["text"] or ""):
+                            unquoted_updates.append((stripped_text, int(tapback["rowid"])))
+                            if tapback["chat_id"] is not None:
+                                chat_id_val = int(tapback["chat_id"])
+                                unquoted_chats.add(chat_id_val)
+                                if tapback["date_unix"] is not None:
+                                    unquoted_locations.append(
+                                        (chat_id_val, float(tapback["date_unix"]))
+                                    )
+                if unquoted_updates:
+                    mirror.executemany(
+                        "UPDATE messages SET text=? WHERE rowid=?",
+                        unquoted_updates,
+                    )
+                if unquoted_chats:
+                    db.queue_chunk_rebuilds(
+                        mirror,
+                        unquoted_chats,
+                        reason="source_deletion",
+                    )
+                if unquoted_locations:
+                    _remove_chunks_holding(mirror, unquoted_locations)
 
             affected_cursor = mirror.execute(
                 f"SELECT DISTINCT m.chat_id {missing_rows} AND m.chat_id IS NOT NULL "
@@ -2406,6 +2487,8 @@ def _sync_contact_phase(
 
     refresh = _contact_refresh_due(mirror, full=full, address_book=address_book)
     if refresh is None:
+        if mirror.in_transaction:
+            mirror.commit()
         return address_book, []
     # Provider refresh is non-interactive and preserves its last good
     # snapshot if Apple/Google is unavailable.
@@ -2758,6 +2841,8 @@ def _select_direct_message_updates(
             continue
         if any(message.get(field) != prior[field] for field in _MIRROR_COMPARED_FIELDS):
             selected.append(message)
+        else:
+            message.pop("_raw_parent_quote", None)
     return selected
 
 
@@ -2804,40 +2889,71 @@ def _split_purged_messages(
     return retained_batch, filtered_count
 
 
+def _updated_reaction_quote(text: str, new_parent_quote: str | None) -> str:
+    """Replace or drop the trailing parent quote on a rendered tapback row."""
+    unquoted = _without_reaction_quote(text)
+    snippet = (new_parent_quote or "").strip()
+    if not snippet:
+        return unquoted
+    if len(snippet) > _REACTION_PARENT_TEXT_CHARS:
+        snippet = snippet[: _REACTION_PARENT_TEXT_CHARS - 3] + "..."
+    return f"{unquoted} to: {snippet!r}"
+
+
 def _reactions_quoting_unsent(
     mirror: sqlite3.Connection,
     batch: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Return mirrored reactions to messages this batch unsends, without their quote.
+    """Return mirrored reactions whose parent this batch unsends or edits.
 
-    A reaction's text quotes its parent, and the reaction itself does not
-    change when the parent is unsent. Call it before the batch is written.
+    A reaction's text quotes its parent, and the reaction row itself does not
+    change in ``chat.db`` when the parent is unsent or edited. Call this before
+    the batch is written; ``_raw_parent_quote`` is popped from ``batch`` items.
     """
     incoming = {int(message["rowid"]) for message in batch}
-    retracted = {
-        int(message["rowid"]): message["guid"] for message in batch if message.get("date_retracted")
+    raw_quotes_by_rowid = {
+        int(message["rowid"]): message.pop("_raw_parent_quote", None) for message in batch
     }
-    unsent_guids: set[str] = set()
-    for rowids in db.batched(list(retracted)):
-        unsent_guids.update(
-            retracted[int(row[0])]
-            for row in mirror.execute(
-                "SELECT rowid FROM messages WHERE COALESCE(date_retracted,0)=0 "
-                f"AND rowid IN ({db._sql_placeholders(rowids)})",
-                rowids,
-            )
-        )
-    if not unsent_guids:
+    candidates = {
+        int(message["rowid"]): message
+        for message in batch
+        if message.get("guid") and (message.get("date_retracted") or message.get("date_edited"))
+    }
+    if not candidates:
         return []
-    return [
-        dict(row) | {"text": _without_reaction_quote(row["text"] or "")}
+    new_quote_by_guid: dict[str, str | None] = {}
+    for rowids in db.batched(list(candidates)):
         for row in mirror.execute(
-            f"SELECT {','.join(db.MESSAGE_COLUMNS)} FROM messages "
-            f"WHERE {message_types.tapback_sql()}"
-        )
-        if int(row["rowid"]) not in incoming
-        and _reaction_parent_lookup_guid(row["associated_message_guid"]) in unsent_guids
-    ]
+            "SELECT rowid,text,COALESCE(date_retracted,0) AS was_retracted "
+            f"FROM messages WHERE rowid IN ({db.sql_placeholders(rowids)})",
+            rowids,
+        ):
+            rowid = int(row["rowid"])
+            incoming_msg = candidates[rowid]
+            guid = str(incoming_msg["guid"])
+            if incoming_msg.get("date_retracted"):
+                if not row["was_retracted"]:
+                    new_quote_by_guid[guid] = None
+            elif incoming_msg.get("text") != row["text"]:
+                raw_quote = raw_quotes_by_rowid.get(rowid)
+                new_quote_by_guid[guid] = (
+                    str(incoming_msg.get("text") or "") if raw_quote is None else str(raw_quote)
+                )
+    if not new_quote_by_guid:
+        return []
+    updated_reactions: list[dict[str, Any]] = []
+    for row in mirror.execute(
+        f"SELECT {','.join(db.MESSAGE_COLUMNS)} FROM messages WHERE {message_types.tapback_sql()}"
+    ):
+        if int(row["rowid"]) in incoming:
+            continue
+        parent_guid = _reaction_parent_lookup_guid(row["associated_message_guid"])
+        if parent_guid not in new_quote_by_guid:
+            continue
+        rewritten = _updated_reaction_quote(row["text"] or "", new_quote_by_guid[parent_guid])
+        if rewritten != (row["text"] or ""):
+            updated_reactions.append(dict(row) | {"text": rewritten})
+    return updated_reactions
 
 
 def _sync_message_phase(
@@ -2894,6 +3010,9 @@ def _sync_message_phase(
                     since_rowid=since_rowid,
                 )
             batch, batch_filtered = _split_purged_messages(selected, purge_cutoff, skipped_progress)
+            for message in selected:
+                if _is_purged(float(message["date_unix"]), purge_cutoff):
+                    message.pop("_raw_parent_quote", None)
             filtered_count += batch_filtered
             if not batch:
                 continue
@@ -3454,21 +3573,41 @@ def _compact_lance_after_purge(
     mirror.commit()
 
 
-def _unquote_reactions_before_purge(mirror: sqlite3.Connection, cutoff_unix: float) -> None:
-    """Drop the quote from each kept reaction whose parent the purge will delete."""
-    quoting = [
-        (_without_reaction_quote(row["text"] or ""), int(row["rowid"]))
+def _reactions_to_unquote_before_purge(
+    mirror: sqlite3.Connection, cutoff_unix: float
+) -> tuple[list[tuple[str, int]], set[int]]:
+    """Find kept reactions whose parent will be purged; return updates and chat IDs."""
+    purged_guids = {
+        str(row[0])
         for row in mirror.execute(
-            "SELECT rowid,text,associated_message_guid FROM messages "
-            f"WHERE {message_types.tapback_sql()} AND date_unix>=?",
+            "SELECT guid FROM messages WHERE date_unix < ? AND guid IS NOT NULL",
             (cutoff_unix,),
         )
-        if mirror.execute(
-            "SELECT 1 FROM messages WHERE guid=? AND date_unix<?",
-            (_reaction_parent_lookup_guid(row["associated_message_guid"]), cutoff_unix),
-        ).fetchone()
-    ]
-    mirror.executemany("UPDATE messages SET text=? WHERE rowid=?", quoting)
+    }
+    if not purged_guids:
+        return [], set()
+    updates: list[tuple[str, int]] = []
+    chat_ids: set[int] = set()
+    for row in mirror.execute(
+        "SELECT rowid,chat_id,text,associated_message_guid FROM messages "
+        f"WHERE {message_types.tapback_sql()} AND date_unix>=?",
+        (cutoff_unix,),
+    ):
+        if _reaction_parent_lookup_guid(row["associated_message_guid"]) in purged_guids:
+            stripped = _without_reaction_quote(row["text"] or "")
+            if stripped != (row["text"] or ""):
+                updates.append((stripped, int(row["rowid"])))
+                if row["chat_id"] is not None:
+                    chat_ids.add(int(row["chat_id"]))
+    return updates, chat_ids
+
+
+def _unquote_reactions_before_purge(mirror: sqlite3.Connection, cutoff_unix: float) -> int:
+    """Drop the quote from each kept reaction whose parent the purge will delete."""
+    quoting, _chat_ids = _reactions_to_unquote_before_purge(mirror, cutoff_unix)
+    if quoting:
+        mirror.executemany("UPDATE messages SET text=? WHERE rowid=?", quoting)
+    return len(quoting)
 
 
 def purge_before(cutoff_unix: float) -> tuple[int, int, int]:
@@ -3505,6 +3644,9 @@ def purge_before(cutoff_unix: float) -> tuple[int, int, int]:
     drop_temp_tables()
     try:
         try:
+            _pending_reaction_updates, reaction_chat_ids = _reactions_to_unquote_before_purge(
+                mirror, cutoff_unix
+            )
             mirror.execute(
                 f"CREATE TEMP TABLE {affected_table}(chat_id INTEGER PRIMARY KEY) WITHOUT ROWID"
             )
@@ -3519,6 +3661,11 @@ def purge_before(cutoff_unix: float) -> tuple[int, int, int]:
                 """,
                 (cutoff_unix, cutoff_unix),
             )
+            if reaction_chat_ids:
+                mirror.executemany(
+                    f"INSERT OR IGNORE INTO {affected_table}(chat_id) VALUES(?)",
+                    ((chat_id,) for chat_id in sorted(reaction_chat_ids)),
+                )
             mirror.execute(
                 f"CREATE TEMP TABLE {chunks_table}(chunk_id TEXT PRIMARY KEY) WITHOUT ROWID"
             )
@@ -3550,11 +3697,16 @@ def purge_before(cutoff_unix: float) -> tuple[int, int, int]:
                 )
                 mirror.commit()
 
-            _unquote_reactions_before_purge(mirror, cutoff_unix)
+            reactions_unquoted = _unquote_reactions_before_purge(mirror, cutoff_unix)
             db.redact_action_payloads_before(mirror, cutoff_unix)
             db.put_integration_state(mirror, _PURGE_CUTOFF_KEY, cutoff_unix)
             msg_cur = mirror.execute("DELETE FROM messages WHERE date_unix < ?", (cutoff_unix,))
             msg_deleted = msg_cur.rowcount
+            if msg_deleted or reactions_unquoted:
+                # FTS5's delete trigger only appends tombstones to segmented
+                # ``messages_fts_data`` BLOBs; rebuilding drops those segments
+                # so ``secure_delete=ON`` + ``VACUUM`` physically purges terms.
+                db.rebuild_fts(mirror, commit=False)
             chunk_cur = mirror.execute(
                 f"DELETE FROM chunks WHERE chunk_id IN (SELECT chunk_id FROM {chunks_table})"
             )
@@ -3715,9 +3867,12 @@ def _parse_cli(argv: list[str]) -> argparse.Namespace:
         parser.error("--allow-chunk-history-loss requires --rebuild-local-index")
     if args.purge_before is not None:
         try:
-            config.parse_calendar_date(args.purge_before)
+            purge_date = config.parse_calendar_date(args.purge_before)
+            cutoff_dt = config.start_of_local_day(purge_date)
         except ValueError:
-            parser.error("invalid --purge-before date; expected YYYY-MM-DD")
+            parser.error("invalid --purge-before date; expected a valid YYYY-MM-DD")
+        if cutoff_dt.timestamp() <= 0:
+            parser.error("--purge-before date must be after the Unix epoch (1970-01-01T00:00:00Z)")
     return args
 
 
@@ -3912,7 +4067,7 @@ def _entrypoint() -> int:
         print(
             "ERROR [source_identity_conflict]: a source ROWID or GUID now identifies "
             "a different message. No source changes were made; stop related "
-            "processes and follow the README recovery procedure.",
+            "processes and follow the recovery procedure in README.md and docs/operations.md.",
             file=sys.stderr,
         )
         return 1

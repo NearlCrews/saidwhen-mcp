@@ -5,6 +5,48 @@ All notable changes are documented here. The project follows
 
 ## [Unreleased]
 
+### Changed
+
+- **Dependencies.** Updated direct and development pins to their latest stable
+  releases (`openai` 3.76.1, `mcp` 2.4.1, `httpx2` 2.18.2, and explicit
+  `setuptools` 84.2.1 in `requirements-dev.txt`).
+- **Coverage and CI gates.** Raised the branch-coverage gate in
+  `pyproject.toml` to 85%, parameterized `mypy --python-version` across the
+  Python 3.11–3.15 CI matrix, added CLI/dependency checks to the macOS CI job,
+  and scoped workflow permissions and concurrency groups.
+
+### Fixed
+
+- **Mirror, sync, and retention.** Rebuilt the SQLite FTS5 shadow segments
+  before `VACUUM` during `--purge-before` so purged terms do not linger in old
+  b-tree blobs; scrubbed or updated tapback reaction quotes during source
+  reconciliation, cross-chat purges, and parent edits; preserved supplementary
+  Unicode planes when scavenging `attributedBody`; bounded `typedstream`
+  header scanning; supported `bp:` reaction GUID prefixes and `3006` custom
+  emoji reaction removals; recognized macOS `/usr/share/zoneinfo.default`
+  symlinks; and pre-validated `.env` entries for embedded NULs and lone
+  surrogates.
+- **Search and MCP boundary.** Added `with_position=True` to LanceDB FTS
+  indexes (with a legacy-index fallback for quoted hybrid phrase queries);
+  hardened FTS5 `NOT` query fail-closed checks (`NEAR/...`, `+`, trailing
+  `NOT`), relative-date grammar validation, former-member group chat filters,
+  and national trunk-zero phone matching in `list_contacts`; prevented
+  `_clamp_response` from returning an empty page that skips an oversized row;
+  avoided mid-HTML-entity cuts; suppressed `0` sentinel timestamps/reaction
+  codes in `get_conversation`; escaped Unicode line separators on
+  `contacts://all` and prompt summaries; returned clean `-32602` prompt
+  validation errors; and closed mirror SQLite connections across worker
+  threads on server shutdown.
+- **Actions, integrations, and setup scripts.** Enforced `IMSG_ACTIONS_ENABLED`
+  and one-time disclosure on direct plan-change tie-breaks; anchored Reminders
+  AppleScript dates at noon to avoid midnight-DST shifts; prevented `23:59`
+  and `reschedule` time-slot end-time rejection/duration clobbering; prevented
+  post-reap `killpg` races in `bounded_subprocess`; stripped URLs before
+  reference-code matching and retained CJK title tokens in duplicate
+  detection; allowed scheduled `saidwhen-actions-runner.sh` runs to coalesce
+  cleanly on lock contention; and hardened `setup.sh` so an existing `.env` is
+  set to `0600` before `config.DATA_DIR` is resolved.
+
 ## [0.2.1] - 2026-12-22
 
 To upgrade, run `git pull && ./setup.sh`, then restart the MCP host. The archive

@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import math
 import sqlite3
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -33,19 +33,26 @@ DEFAULT_GAP_MIN: int = 5
 # Window (minutes) for context messages before a burst, and after it on request.
 DEFAULT_LOOKBACK_MIN: int = 15
 
-# SELECT/FROM/JOIN clause shared by inbound-message queries that produce
-# rows for ``row_to_message_dict``. Append a WHERE / ORDER BY at the call
-# site. Single source of truth for the column set.
-MESSAGE_SELECT = f"""
+
+def message_select_sql() -> str:
+    """Return the shared SELECT/FROM/JOIN clause for :func:`row_to_message_dict`."""
+    return f"""
 SELECT m.rowid,
        substr(m.text,1,{config.ACTION_MAX_MESSAGE_BYTES + 1}) AS text,
        m.date_unix, substr(m.sender_handle,1,512) AS sender_handle, m.is_from_me,
        m.date_edited, m.date_retracted,
        m.chat_id,
-       substr(c.display_name,1,1024) AS chat_name
+       substr(c.display_name,1,1024) AS chat_name,
+       substr(c.participants,1,4096) AS chat_participants
 FROM messages m
 LEFT JOIN chats c ON m.chat_id = c.chat_id
 """
+
+
+# SELECT/FROM/JOIN clause shared by inbound-message queries that produce
+# rows for ``row_to_message_dict``. Append a WHERE / ORDER BY at the call
+# site. Single source of truth for the column set.
+MESSAGE_SELECT = message_select_sql()
 # Rows that are not something a person said: an unsent message (its mirrored
 # text is the ``[unsent]`` placeholder) and a tapback (its mirrored text is a
 # rendered "reacted to" line quoting another message). They stay out of
@@ -145,7 +152,7 @@ def _minutes_to_seconds(value: float, *, name: str) -> float:
 
 
 def group_into_bursts(
-    messages: list[dict[str, Any]],
+    messages: Iterable[dict[str, Any]],
     gap_min: float = DEFAULT_GAP_MIN,
 ) -> list[Burst]:
     """Group messages into per-chat bursts.
@@ -171,9 +178,6 @@ def group_into_bursts(
         numeric ``chat_id`` order) and ordered by ``oldest_ts`` within a chat.
 
     """
-    if not messages:
-        return []
-
     gap_secs = _minutes_to_seconds(gap_min, name="gap_min")
 
     # Decorate before sorting so messages without any chat identifier get a
@@ -188,6 +192,9 @@ def group_into_bursts(
         else:
             token = ("known", f"{type(key).__qualname__}:{key!r}")
         decorated.append((token, _message_timestamp(msg), position, key, msg))
+
+    if not decorated:
+        return []
 
     sorted_msgs = sorted(decorated, key=lambda item: item[:3])
 
@@ -235,21 +242,29 @@ def row_to_message_dict(
     """
     is_from_me = bool(row["is_from_me"])
     handle = row["sender_handle"] or ""
-    name = "Me" if is_from_me else (contacts.get(handle) or handle)
+    name = "Me" if is_from_me else (contacts.get(handle) or handle or "Unknown")
     date_unix = row["date_unix"]
     text = config.truncate_utf8(
         row["text"],
         config.ACTION_MAX_MESSAGE_BYTES,
         marker="…[truncated]",
     )
+    row_keys = set(row.keys())
+    raw_participants = row["chat_participants"] if "chat_participants" in row_keys else None
+    chat_label = (
+        row["chat_name"]
+        or (db.format_participants(raw_participants, contacts) if raw_participants else "")
+        or "Unknown"
+    )
     return {
         "rowid": row["rowid"],
         "text": text,
         "sender": name,
         "sender_handle": handle,
+        "is_from_me": is_from_me,
         "date_unix": date_unix,
         "date_str": config.format_ts(date_unix),
-        "chat": row["chat_name"] or "Unknown",
+        "chat": chat_label,
         "chat_id": row["chat_id"],
         "is_context": is_context or is_from_me,
         # These stay local (they are deliberately omitted from the provider
@@ -264,10 +279,17 @@ def contact_names_for_rows(
     rows: Sequence[sqlite3.Row],
 ) -> dict[str, str]:
     """Resolve only handles present in an already bounded message result."""
-    return db.get_contact_names(
-        conn,
-        [str(row["sender_handle"]) for row in rows if row["sender_handle"]],
-    )
+    handles: set[str] = set()
+    for row in rows:
+        if row["sender_handle"]:
+            handles.add(str(row["sender_handle"]))
+        try:
+            participants = row["chat_participants"]
+        except IndexError:
+            participants = None
+        if participants:
+            handles.update(db.split_handles(str(participants))[:32])
+    return db.get_contact_names(conn, list(handles))
 
 
 def fetch_burst_context(
@@ -305,7 +327,7 @@ def fetch_burst_context(
     are left out (:data:`CONVERSATION_TEXT_FILTER_SQL`), as they are for
     triggers.
     """
-    if chat_id is None:
+    if isinstance(chat_id, bool) or not isinstance(chat_id, int) or chat_id <= 0:
         return []
 
     before_ts = _finite_float(before_ts, "before_ts must be a finite number")
@@ -314,6 +336,8 @@ def fetch_burst_context(
         last_ts = until_ts = before_ts
     else:
         last_ts = _finite_float(through_ts, "through_ts must be a finite number")
+        if last_ts < before_ts:
+            raise ValueError("through_ts must not precede before_ts")
         until_ts = last_ts + window_secs
     excluded_sql, excluded = db.sql_in_list(list(exclude_rowids))
     max_messages = config.ACTION_CONTEXT_MAX_MESSAGES
@@ -321,7 +345,7 @@ def fetch_burst_context(
     try:
         conn = db.get_conn()
         rows = conn.execute(
-            MESSAGE_SELECT
+            message_select_sql()
             + """
             WHERE m.chat_id = ?
               AND m.text IS NOT NULL

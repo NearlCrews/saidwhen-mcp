@@ -37,8 +37,10 @@ was texted: plans, addresses, codes, links, recommendations, who said what.
    kind of match wins: the whole name, then whole words in any order
    (`Example, Sam` finds "Sam J. Example"), then word beginnings, then any
    part of a name or address; a former name is tried only when nothing
-   current matches. If unsure, or after an `unknown_contact` or
-   `ambiguous_contact` error, call `resolve_contact`.
+   current matches. After `ambiguous_contact`, call `resolve_contact`; after
+   `unknown_contact`, try `list_contacts` (or a shorter query with
+   `resolve_contact`). If unsure before searching, call `resolve_contact`
+   first.
    `status: "unique"` → use `candidates[0].name`; if `match` is `"word"`,
    `"prefix"`, or `"partial"` rather than `"exact"`, or `former_name` is
    true, check that name is the person the user meant. `"ambiguous"` → ask
@@ -57,7 +59,8 @@ was texted: plans, addresses, codes, links, recommendations, who said what.
    (`reserv*`), `OR` (`airbnb OR hotel`), or an exact phrase in double quotes
    (`"gate code"`). `query_strategy` says how the query was read: `"exact"`
    and `"all_terms"` (punctuation was ignored) mean each hit has every word;
-   `"any_terms"` means no message did, so a hit may have only one of them.
+   `"any_terms"` means no message did, so a hit may have only one of them (4+
+   character words also match prefixes).
    Tapback reactions quote the message they answer and come last, marked
    `is_reaction`; do not count one as a message. An emoji alone finds
    nothing: search for a word near it. If nothing matches, read the `hint`
@@ -65,11 +68,12 @@ was texted: plans, addresses, codes, links, recommendations, who said what.
    nothing.
 3. **Context.** To see what was said around a search hit, call
    `get_conversation` with that contact, `after` = the hit's day, and
-   `before` = the next day. Every hit carries its `chat_id` (and local hits
-   a `message_id`); for a group chat, also pass `chat_id` so only that chat
-   is read, with `contact` set to someone in it (the hit's `sender`, or a
-   name from `participants`). `unknown_chat` means that person is not in
-   that chat.
+   `before` = the next day. Hits in a chat carry `chat_id` (and local hits
+   a `message_id`; an orphaned message may omit `chat_id`). For a group chat,
+   also pass `chat_id` so only that chat is read, with `contact` set to
+   someone in it (the hit's `sender` when not `"Me"`, a name from
+   `participants`, or an address from `list_conversations`
+   `participants_raw`). `unknown_chat` means that person is not in that chat.
 4. **Dates.** `after` is inclusive and `before` is exclusive. Use
    `YYYY-MM-DD` or phrases like `"yesterday"`, `"last week"`,
    `"past 3 months"`. For all of 2026-09-12, send
@@ -96,11 +100,12 @@ was texted: plans, addresses, codes, links, recommendations, who said what.
 ## Bulk analysis
 
 For whole-conversation reviews (hundreds of messages, "review my texts with X"),
-follow `references/conversation-analysis.md`: frame the window with
-`conversation_stats` plus a pre-window probe, page sequentially into spillover
-files, parse them with Python in execute_code (read_file mangles single-line
-JSON; `date_unix` is standard Unix epoch), compute balance/responsiveness stats,
-read the full transcript from a scratch working copy, and delete that copy after.
+follow [references/conversation-analysis.md](references/conversation-analysis.md):
+frame the window with `conversation_stats` plus a pre-window probe, page
+sequentially with `next_cursor`, process pages in memory (or parse host
+spillover files with Python; `date_unix` is standard Unix epoch, or `null` when
+the source date was absent), compute balance/responsiveness stats, and delete
+any owner-only temporary working file immediately after.
 
 ## Answering
 

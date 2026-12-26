@@ -33,8 +33,9 @@ _BUILTIN_SLOTS = {
 
 
 @pytest.fixture(autouse=True)
-def _pristine_config_after():
+def _pristine_config_after(monkeypatch):
     yield
+    monkeypatch.undo()
     for name in _ENRICHMENT_VARS:
         os.environ.pop(name, None)
     importlib.reload(config)

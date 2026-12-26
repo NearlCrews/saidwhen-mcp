@@ -14,11 +14,16 @@ from tests._helpers import ROOT
 MAX_PUBLIC_FILE_BYTES = 2 * 1024 * 1024
 
 _EMAIL_RE = re.compile(r"(?i)(?<![\w.+-])([\w.+-]+)@([a-z0-9.-]+\.[a-z]{2,})(?![\w.-])")
-_PHONE_RE = re.compile(r"(?<!\d)(?:\+?1[ .()-]*)?\(?[2-9]\d{2}\)?[ .-]*[2-9]\d{2}[ .-]*\d{4}(?!\d)")
+_PHONE_RE = re.compile(
+    r"(?<!\d)(?:"
+    r"(?:\+?1[ .()-]*)?\(?[2-9]\d{2}\)?[ .-]*[2-9]\d{2}[ .-]*\d{4}"
+    r"|\+[2-9]\d{1,2}(?:[ .()-]*\d){7,12}"
+    r")(?!\d)"
+)
 # Pinned GitHub Action commit SHAs are 40 hex digits and routinely contain
 # phone-shaped digit runs; they are never contact data.
 _COMMIT_SHA_RE = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{40}(?![0-9a-fA-F])")
-_USER_PATH_RE = re.compile(re.escape("/" + "Users/") + r"([^/\s\"'<>]+)")
+_USER_PATH_RE = re.compile(r"/(?:Users|home)/([^/\s\"'<>]+)")
 _ALLOWED_EXAMPLE_DOMAINS = {"example.com", "example.net", "example.org", "example.test"}
 _ALLOWED_USER_PATHS = {"alice", "example", "private"}
 _FORBIDDEN_EXACT_NAMES = {
@@ -37,6 +42,9 @@ _FORBIDDEN_EXACT_NAMES = {
 }
 _FORBIDDEN_SUFFIXES = {
     ".abcddb",
+    ".abcddb-journal",
+    ".abcddb-shm",
+    ".abcddb-wal",
     ".db",
     ".db-journal",
     ".db-shm",
@@ -56,6 +64,8 @@ _FORBIDDEN_SUFFIXES = {
     ".sqlite-shm",
     ".sqlite-wal",
     ".sqlite3-journal",
+    ".sqlite3-shm",
+    ".sqlite3-wal",
 }
 
 
@@ -116,6 +126,8 @@ def _forbidden_path(relative: Path) -> bool:
         Path("private_token.json"),
         Path("credentials-local.json"),
         Path("archive.sqlite-wal"),
+        Path("archive.sqlite3-wal"),
+        Path("AddressBook-v22.abcddb-wal"),
         Path("runtime.log"),
         Path("logs/saidwhen-sync.log.old"),
         Path("archive/sync_state.json"),
@@ -146,11 +158,17 @@ def _phone_candidates(line: str) -> list[str]:
 
 def _is_allowed_phone(candidate: str) -> bool:
     digits = "".join(character for character in candidate if character.isdigit())
+    uk_drama = ("44" + "7700900", "440" + "7700900")
+    if digits.startswith(uk_drama):
+        return True
+    if candidate.lstrip().startswith("+") and not digits.startswith("1"):
+        # Unassigned +999 test prefix or synthetic numbers built around 555.
+        return digits.startswith(("999", "555")) or "555" in digits[2:]
     if len(digits) == 11 and digits.startswith("1"):
         digits = digits[1:]
     if len(digits) == 10:
         return digits[:3] == "555" or digits[3:6] == "555"
-    return digits.startswith("447700900")
+    return False
 
 
 def test_phone_candidates_skip_pinned_commit_shas() -> None:

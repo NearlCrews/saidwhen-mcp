@@ -771,16 +771,18 @@ def _note_delivery_failure(conn: sqlite3.Connection, fingerprint: str) -> None:
     """Move a still-unsettled action behind the others waiting for delivery."""
     try:
         conn.execute(
-            """
+            f"""
             UPDATE action_log
             SET updated_unix = ?
-            WHERE candidate_key = ? AND status IN ('reserved', 'attempting', 'pending')
+            WHERE {_CANDIDATE_MATCH_SQL}
+              AND status IN ('reserved', 'attempting', 'pending')
             """,
-            (time.time(), fingerprint),
+            (time.time(), *_candidate_match_params(fingerprint)),
         )
         conn.commit()
-    except sqlite3.Error:
-        conn.rollback()
+    except BaseException:
+        if conn.in_transaction:
+            conn.rollback()
         raise
 
 
@@ -791,18 +793,20 @@ def _mark_action_attempting(
     """Durably mark the last safe point before an external write attempt."""
     try:
         cursor = conn.execute(
-            """
+            f"""
             UPDATE action_log
             SET status = 'attempting', updated_unix = ?
-            WHERE candidate_key = ? AND status = 'reserved'
+            WHERE {_CANDIDATE_MATCH_SQL}
+              AND status = 'reserved'
             """,
-            (time.time(), fingerprint),
+            (time.time(), *_candidate_match_params(fingerprint)),
         )
         if cursor.rowcount != 1:
             raise RuntimeError("action was not in the reserved state")
         conn.commit()
-    except (sqlite3.Error, RuntimeError):
-        conn.rollback()
+    except BaseException:
+        if conn.in_transaction:
+            conn.rollback()
         raise
 
 
@@ -847,11 +851,15 @@ def _unclaimed_reminder(
             MAX_ACTION_RESPONSE_ITEMS,
         ),
     ).fetchall()
+    normalized_action_title = _sanitize_arg(action.title, max_len=200).casefold()
     for sibling in siblings:
         payload = _payload_object(sibling["payload_json"])
         title = payload.get("title") if payload is not None else None
-        # Reminders compares names without case, so this does too.
-        if not isinstance(title, str) or title.casefold() == action.title.casefold():
+        # Reminders compares sanitized names without case, so this does too.
+        if (
+            not isinstance(title, str)
+            or _sanitize_arg(title, max_len=200).casefold() == normalized_action_title
+        ):
             raise LookupError("a sibling action may own the reminder")
     return unclaimed[0]
 
@@ -873,8 +881,9 @@ def _mark_action_created(
         if cursor.rowcount != 1:
             raise RuntimeError("action completion record was not found")
         conn.commit()
-    except (sqlite3.Error, RuntimeError):
-        conn.rollback()
+    except BaseException:
+        if conn.in_transaction:
+            conn.rollback()
         raise
 
 
@@ -902,8 +911,9 @@ def _mark_action_needs_review(
         if cursor.rowcount != 1:
             raise RuntimeError("action review record was not found")
         conn.commit()
-    except (sqlite3.Error, RuntimeError):
-        conn.rollback()
+    except BaseException:
+        if conn.in_transaction:
+            conn.rollback()
         raise
 
 
@@ -921,19 +931,24 @@ def _mark_action_dismissed(
     """
     try:
         cursor = conn.execute(
-            """
+            f"""
             UPDATE action_log
             SET status = 'dismissed', review_reason = ?, updated_unix = ?
-            WHERE candidate_key = ?
+            WHERE {_CANDIDATE_MATCH_SQL}
               AND status IN ('reserved', 'attempting', 'pending')
             """,
-            (_sanitize_arg(reason, max_len=200), time.time(), fingerprint),
+            (
+                _sanitize_arg(reason, max_len=200),
+                time.time(),
+                *_candidate_match_params(fingerprint),
+            ),
         )
         if cursor.rowcount != 1:
             raise RuntimeError("dismissed action record was not awaiting delivery")
         conn.commit()
-    except (sqlite3.Error, RuntimeError):
-        conn.rollback()
+    except BaseException:
+        if conn.in_transaction:
+            conn.rollback()
         raise
 
 

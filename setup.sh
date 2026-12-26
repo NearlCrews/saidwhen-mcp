@@ -25,7 +25,8 @@ Usage: ./setup.sh [options]
   --uninstall-scheduler       unload the sync LaunchAgent, move plist to Trash
   --install-action-scheduler  install/update the hourly action-scanner agent
   --action-scheduler-status   show action-scanner LaunchAgent status and exit
-  --uninstall-action-scheduler  unload the action-scanner LaunchAgent
+  --uninstall-action-scheduler
+                              unload the action-scanner LaunchAgent, move plist to Trash
   -h, --help                  show this help
 USAGE
 }
@@ -77,6 +78,7 @@ python_is_supported() {
 }
 
 find_python() {
+    local brew_prefix cmd
     if command -v brew >/dev/null 2>&1; then
         brew_prefix="$(brew --prefix python 2>/dev/null || true)"
         if [ -n "$brew_prefix" ] && [ -x "$brew_prefix/bin/python3" ] \
@@ -103,7 +105,7 @@ if [ -z "$PYTHON" ]; then
     exit 1
 fi
 
-echo "Using Python: $PYTHON ($($PYTHON --version))"
+echo "Using Python: $PYTHON ($("$PYTHON" --version))"
 
 # ---------------------------------------------------------------------------
 # Virtual environment
@@ -115,6 +117,9 @@ VENV="$SCRIPT_DIR/.venv"
 
 if [ -L "$VENV" ]; then
     echo "Error: refusing symlinked virtual environment: $VENV" >&2
+    exit 1
+elif [ -e "$VENV" ] && [ ! -d "$VENV" ]; then
+    echo "Error: refusing non-directory virtual environment path: $VENV" >&2
     exit 1
 fi
 if [ ! -d "$VENV" ]; then
@@ -139,7 +144,7 @@ VENV_VERSION="$(python_minor_version "$VENV_PY")"
 if [ "$VENV_VERSION" != "$(python_minor_version "$PYTHON")" ]; then
     # A working, supported environment keeps serving the scheduler and MCP
     # registration; recreating it is the operator's choice, not a hard stop.
-    echo "Note: .venv uses Python $VENV_VERSION; $PYTHON is $($PYTHON --version)."
+    echo "Note: .venv uses Python $VENV_VERSION; $PYTHON is $("$PYTHON" --version)."
     echo "      To switch, move $VENV aside and rerun setup."
 fi
 
@@ -165,6 +170,23 @@ fi
 "$VENV_PY" -m pip install --no-deps -e . -q
 
 echo "Dependencies installed."
+
+# ---------------------------------------------------------------------------
+# Pre-validate any existing .env before importing saidwhen.config
+# ---------------------------------------------------------------------------
+# config.py ignores a .env whose permissions are looser than 0600, which would
+# fall back to the default IMSG_DATA_DIR if we resolved DATA_DIR_PATH first.
+EXISTING_DOTENV_HARDENED=0
+if [ -L .env ]; then
+    echo "Error: refusing symlinked .env; use an owner-only regular file." >&2
+    exit 1
+elif [ -e .env ] && [ ! -f .env ]; then
+    echo "Error: refusing non-regular .env; move it aside and rerun setup." >&2
+    exit 1
+elif [ -f .env ]; then
+    chmod 600 .env
+    EXISTING_DOTENV_HARDENED=1
+fi
 
 # ---------------------------------------------------------------------------
 # Data directories — owner-only, excluded from Time Machine & cloud backup
@@ -208,12 +230,8 @@ echo "Backup exclusion was requested where macOS tools support it; verify your b
 # .env template
 # ---------------------------------------------------------------------------
 
-if [ -L .env ]; then
-    echo "Error: refusing symlinked .env; use an owner-only regular file." >&2
-    exit 1
-elif [ -e .env ] && [ ! -f .env ]; then
-    echo "Error: refusing non-regular .env; move it aside and rerun setup." >&2
-    exit 1
+if [ "$EXISTING_DOTENV_HARDENED" = "1" ]; then
+    echo ".env already exists (rechecked 0600)."
 elif [ ! -f .env ]; then
     if [ -L .env.example ] || [ ! -f .env.example ]; then
         echo "Error: .env.example must be a regular non-symlink file." >&2
@@ -222,9 +240,6 @@ elif [ ! -f .env ]; then
     cp .env.example .env
     chmod 600 .env
     echo "Created .env from .env.example (0600); semantic indexing remains off."
-else
-    chmod 600 .env
-    echo ".env already exists (rechecked 0600)."
 fi
 
 # ---------------------------------------------------------------------------
@@ -294,8 +309,8 @@ print('All direct runtime imports verified.')
 echo ""
 echo "Setup complete! Next steps:"
 echo "  1. Grant Full Disk Access if not already (see warning above)"
-echo "  2. Run: $VENV/bin/saidwhen-sync"
-echo "  3. Search locally: $VENV/bin/saidwhen-search \"your query\" --mode local"
+echo "  2. Run: \"$VENV/bin/saidwhen-sync\""
+echo "  3. Search locally: \"$VENV/bin/saidwhen-search\" \"your query\" --mode local"
 
 # ---------------------------------------------------------------------------
 # MCP host registration
@@ -321,7 +336,7 @@ Hosts that do not show MCP server instructions to the model can also load the
 agent skill in $SCRIPT_DIR/skills (see README.md).
 
 Smoke-test the server (lists registered tools without starting stdio):
-  $VENV_PY -c "import asyncio; from saidwhen.mcp_server import mcp; \\
+  "$VENV_PY" -c "import asyncio; from saidwhen.mcp_server import mcp; \\
     print(sorted(t.name for t in asyncio.run(mcp.list_tools())))"
 SNIPPET
 fi

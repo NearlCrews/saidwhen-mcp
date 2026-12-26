@@ -34,6 +34,7 @@ from saidwhen.store.db import (
 __all__ = [
     "MATCH_TIERS",
     "addresses_for_identity",
+    "bounded_limit",
     "build_address_book_from_mirror",
     "format_participants",
     "normalize_phone",
@@ -57,11 +58,14 @@ _MAX_QUERY_WORDS = 16
 _PHONE_QUERY_RE = re.compile(r"\+?[\d\s().-]+")
 
 
-def _bounded_limit(value: object, *, name: str) -> int:
+def bounded_limit(value: object, *, name: str) -> int:
     """Validate one public result cap without accepting booleans or floats."""
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError(f"{name} must be an integer")
     return max(1, min(value, 10_000))
+
+
+_bounded_limit = bounded_limit
 
 
 # An address belongs to the person named by its preferred CURRENT alias. A
@@ -287,18 +291,22 @@ def _match_identities(
             WHERE tier IS NOT NULL
         ),
         winners AS (
-            SELECT r.identity_key,MIN(r.best_tier) AS tier,
+            SELECT r.identity_key,r.best_tier AS tier,
                    COALESCE(
                        MIN(CASE
                            WHEN {named_contact_sql("c")}
-                           THEN c.display_name
+                           THEN substr(c.display_name,1,:field_chars)
                        END),
-                       MIN(c.address)
+                       MIN(substr(c.address,1,:field_chars))
                    ) AS candidate_name
-            FROM ranked r
-            JOIN contacts c ON c.address=r.address
-            WHERE r.tier=r.best_tier
-            GROUP BY r.identity_key
+            FROM (
+                SELECT DISTINCT identity_key,best_tier
+                FROM ranked
+                WHERE tier=best_tier
+            ) r
+            JOIN contact_identities ci ON ci.identity_key=r.identity_key
+            JOIN contacts c ON c.address=ci.address
+            GROUP BY r.identity_key,r.best_tier
         )
         SELECT w.identity_key,w.candidate_name,w.tier,
                MAX({_CHAT_LAST_MESSAGE_SQL}) AS last_unix,
@@ -401,18 +409,20 @@ def resolve_identity(
             WHERE identity_key IN {identities_sql}
         )
     """
+    field_chars = config.MIRROR_CONTACT_MAX_FIELD_CHARS
     totals: dict[tuple[str, str], int] = {}
     for row in conn.execute(
         f"""
         {selected_cte},
         values_to_rank AS (
-            SELECT 'addresses' AS field,identity_key,address AS value FROM selected
+            SELECT 'addresses' AS field,identity_key,substr(address,1,?) AS value
+            FROM selected
             UNION ALL
-            SELECT DISTINCT 'aliases',s.identity_key,a.alias
+            SELECT DISTINCT 'aliases',s.identity_key,substr(a.alias,1,?)
             FROM selected s JOIN contact_aliases a ON a.address=s.address
             WHERE a.alias IS NOT NULL AND a.alias!=''
             UNION ALL
-            SELECT DISTINCT 'sources',s.identity_key,a.source
+            SELECT DISTINCT 'sources',s.identity_key,substr(a.source,1,?)
             FROM selected s JOIN contact_aliases a ON a.address=s.address
             WHERE a.source IS NOT NULL AND a.source!=''
         ),
@@ -429,7 +439,7 @@ def resolve_identity(
         WHERE value_rank <= ?
         ORDER BY field,identity_key,value_rank
         """,
-        (*identity_params, value_limit),
+        (*identity_params, field_chars, field_chars, field_chars, value_limit),
     ):
         grouped[row["identity_key"]][row["field"]].append(row["value"])
         totals[row["field"], row["identity_key"]] = int(row["total_values"])

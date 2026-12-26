@@ -6,8 +6,8 @@ Describe the change and why it is needed.
 
 - [ ] Ruff lint and format checks pass.
 - [ ] Mypy passes.
-- [ ] The mocked test suite passes.
-- [ ] `pip check` and `pip-audit` pass.
+- [ ] The mocked test suite and branch coverage check (`coverage report`) pass.
+- [ ] `pip check`, `pip-audit`, and `detect-secrets-hook` pass.
 - [ ] Shell/plist checks pass when those files changed.
 
 ## Privacy and safety
@@ -19,5 +19,6 @@ Describe the change and why it is needed.
 - [ ] Any message-upload or external-write path remains explicit and opt-in.
 - [ ] MCP fencing, structured errors, pagination, and response caps are intact.
 - [ ] MCP tool, parameter, or result-field changes are reflected in the tool
-      descriptions, README, and `skills/apple/saidwhen/SKILL.md`.
+      descriptions, README, `docs/` (`docs/search.md`, `docs/llm-safety.md`),
+      and `skills/apple/saidwhen/SKILL.md`.
 - [ ] Schema changes use a new forward-only, idempotent migration.

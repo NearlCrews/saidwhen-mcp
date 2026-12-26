@@ -617,7 +617,6 @@ def test_list_contacts_filter_and_pagination(monkeypatch):
         else:
             q = query.lower()
             matched = [r for r in all_rows if q in r["name"].lower() or q in r["address"].lower()]
-            rows = matched[offset : offset + limit]
         total = len(matched)
         rows = matched[offset : offset + limit]
         return {

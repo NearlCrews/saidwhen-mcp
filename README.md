@@ -250,7 +250,9 @@ can read names from there after a one-time authorization. See
 ### Calendar events and reminders
 
 The action scanner turns plans and tasks in new messages into Google
-Calendar events and Apple Reminders. It is off by default; read
+Calendar events and Apple Reminders (`./setup.sh --install-action-scheduler`,
+`--action-scheduler-status`, and `--uninstall-action-scheduler` manage its
+hourly LaunchAgent). It is off by default; read
 [Action scanner](docs/actions.md) before enabling it.
 
 ## Updating and uninstalling

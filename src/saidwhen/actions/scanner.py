@@ -25,6 +25,7 @@ import argparse
 import fcntl
 import json
 import math
+import os
 import re
 import sqlite3
 import sys
@@ -36,6 +37,7 @@ from datetime import datetime
 from typing import Any, Literal, TextIO
 
 from saidwhen import config
+from saidwhen.actions.backlog import parse_scanner_state_dict
 from saidwhen.actions.delivery import (
     _REMINDER_TOOL_MAX_OUTPUT_BYTES,
     ReminderLookupError,
@@ -75,12 +77,14 @@ from saidwhen.actions.extraction import (
     fetch_new_messages,
 )
 from saidwhen.actions.ledger import (
+    _CANDIDATE_MATCH_SQL,
     _MAX_LEDGER_KEY_CHARS,
     _MAX_PERSISTED_ACTION_JSON_CHARS,
     _action_fingerprint,
     _action_source_is_current,
     _ActionRecord,
     _calendar_event_id,
+    _candidate_match_params,
     _decode_action_snapshot,
     _deserialize_action_payload,
     _frozen_triggers,
@@ -270,53 +274,11 @@ def load_state() -> dict[str, Any]:
     except (config.PrivateFileError, UnicodeError, json.JSONDecodeError) as e:
         raise RuntimeError(f"scanner state is unreadable: {STATE_FILE.name}") from e
 
-    if not isinstance(data, dict):
-        raise RuntimeError("scanner state must be a JSON object")
-    last_scan = data.get("last_scan_unix", 0)
-    last_rowid = data.get("last_rowid", 0)
-    if isinstance(last_rowid, bool) or not isinstance(last_rowid, int) or last_rowid < 0:
-        raise RuntimeError("scanner state has an invalid last_rowid")
-    rowid_initialized = data.get(
-        "rowid_watermark_initialized",
-        last_rowid > 0,
-    )
-    last_revision_apple = data.get("last_revision_apple", 0)
-    last_revision_rowid = data.get("last_revision_rowid", 0)
-    revision_initialized = data.get(
-        "revision_watermark_initialized",
-        "last_revision_apple" in data and "last_revision_rowid" in data,
-    )
-    if (
-        isinstance(last_scan, bool)
-        or not isinstance(last_scan, (int, float))
-        or not math.isfinite(last_scan)
-        or last_scan < 0
-    ):
-        raise RuntimeError("scanner state has an invalid last_scan_unix")
-    if not isinstance(rowid_initialized, bool):
-        raise RuntimeError("scanner state has an invalid rowid_watermark_initialized")
-    if (
-        isinstance(last_revision_apple, bool)
-        or not isinstance(last_revision_apple, int)
-        or last_revision_apple < 0
-    ):
-        raise RuntimeError("scanner state has an invalid last_revision_apple")
-    if (
-        isinstance(last_revision_rowid, bool)
-        or not isinstance(last_revision_rowid, int)
-        or last_revision_rowid < 0
-    ):
-        raise RuntimeError("scanner state has an invalid last_revision_rowid")
-    if not isinstance(revision_initialized, bool):
-        raise RuntimeError("scanner state has an invalid revision_watermark_initialized")
+    validated = parse_scanner_state_dict(data)
+    raw_counts = data.get("unusable_response_counts") if isinstance(data, dict) else None
     return {
-        "last_scan_unix": float(last_scan),
-        "last_rowid": last_rowid,
-        "rowid_watermark_initialized": rowid_initialized,
-        "last_revision_apple": last_revision_apple,
-        "last_revision_rowid": last_revision_rowid,
-        "revision_watermark_initialized": revision_initialized,
-        "unusable_response_counts": _valid_unusable_counts(data.get("unusable_response_counts")),
+        **validated,
+        "unusable_response_counts": _valid_unusable_counts(raw_counts),
     }
 
 
@@ -512,23 +474,27 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--review-limit",
         type=int,
-        default=25,
+        default=None,
         help="Review rows per page (1-100; default 25)",
     )
     parser.add_argument(
         "--review-offset",
         type=int,
-        default=0,
+        default=None,
         help="Review pagination offset (default 0)",
+    )
+    parser.add_argument(
+        "--scheduled",
+        action="store_true",
+        help=argparse.SUPPRESS,
     )
     return parser
 
 
 def _busy_lock_exit_code(args: argparse.Namespace) -> int:
-    """Return temp-failure for an explicit command, clean no-op for cron."""
-    explicitly_requested = any(
+    """Return temp-failure for an explicit command, clean no-op for LaunchAgent/cron."""
+    explicit_maintenance = any(
         (
-            args.live,
             args.dry_run,
             args.lookback is not None,
             args.backfill is not None,
@@ -536,7 +502,12 @@ def _busy_lock_exit_code(args: argparse.Namespace) -> int:
             args.resolve_action is not None,
         )
     )
-    return 75 if explicitly_requested else 0
+    is_scheduled = bool(
+        getattr(args, "scheduled", False) or os.environ.get("IMSG_SCHEDULED_RUN") == "1"
+    )
+    if is_scheduled and not explicit_maintenance:
+        return 0
+    return 75 if (args.live or explicit_maintenance) else 0
 
 
 def _validate_cli_args(
@@ -546,6 +517,12 @@ def _validate_cli_args(
     """Validate cross-option constraints before taking the run lock."""
     if args.lookback is not None and (not math.isfinite(args.lookback) or args.lookback <= 0):
         parser.error("--lookback must be a positive finite number of hours")
+    if (
+        args.review_limit is not None or args.review_offset is not None
+    ) and not args.review_actions:
+        parser.error("--review-limit and --review-offset require --review-actions")
+    args.review_limit = 25 if args.review_limit is None else args.review_limit
+    args.review_offset = 0 if args.review_offset is None else args.review_offset
     if not 1 <= args.review_limit <= 100:
         parser.error("--review-limit must be from 1 to 100")
     if args.review_offset < 0:
@@ -662,9 +639,10 @@ def _resolve_action_review(candidate_key: str, resolution: str) -> int:
             f"""
             UPDATE action_log
             SET status=?, updated_unix=?
-            WHERE candidate_key=? AND {_REVIEWABLE_SQL}
+            WHERE ({_CANDIDATE_MATCH_SQL} OR COALESCE(candidate_key, fingerprint)=?)
+              AND {_REVIEWABLE_SQL}
             """,
-            (resolution, time.time(), candidate_key),
+            (resolution, time.time(), *_candidate_match_params(candidate_key), candidate_key),
         )
         if cursor.rowcount != 1:
             conn.rollback()
@@ -675,12 +653,17 @@ def _resolve_action_review(candidate_key: str, resolution: str) -> int:
             return 1
         conn.commit()
     except sqlite3.Error as e:
-        conn.rollback()
+        if conn.in_transaction:
+            conn.rollback()
         print(
             f"Could not update action review ({_safe_extraction_error(e)}).",
             file=sys.stderr,
         )
         return 1
+    except BaseException:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
     print(f"Action review marked {resolution}: {candidate_key}")
     return 0
 

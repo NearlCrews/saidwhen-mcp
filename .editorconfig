@@ -10,10 +10,10 @@ trim_trailing_whitespace = true
 indent_style = space
 indent_size = 4
 
-[{*.md,*.yml}]
+[{*.md,*.yml,*.yaml,*.toml,*.json}]
 indent_style = space
 indent_size = 2
 
-[*.sh]
+[{*.sh,*.plist.template}]
 indent_style = space
 indent_size = 4

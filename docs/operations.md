@@ -124,7 +124,7 @@ half-loaded address book looks like. It changes nothing, logs one line with
 counts only
 
 ```text
-Warning: contact refresh not applied: it would remove the name from N of M named contacts (limit L). Run saidwhen-sync --refresh-names to apply it.
+Warning: contact refresh not applied: it would remove the name from N of M named contacts (limit L). Run .venv/bin/saidwhen-sync --refresh-names to apply it.
 ```
 
 and records `{"status": "mass_clear_blocked", ...}` as the latest attempt,
@@ -143,6 +143,10 @@ Contacts shows the expected cards, then run:
 ./setup.sh --install-scheduler
 ./setup.sh --scheduler-status
 ./setup.sh --uninstall-scheduler
+
+./setup.sh --install-action-scheduler
+./setup.sh --action-scheduler-status
+./setup.sh --uninstall-action-scheduler
 ```
 
 The generated sync LaunchAgent has exactly one executable argument, runs at
@@ -289,6 +293,7 @@ where KEY starts the candidate key of the earlier action it resembles.
 
 ```bash
 .venv/bin/saidwhen-actions --review-actions
+.venv/bin/saidwhen-actions --review-actions --review-limit 25 --review-offset 25
 .venv/bin/saidwhen-actions \
   --resolve-action CANDIDATE_KEY --resolution created
 .venv/bin/saidwhen-actions \
@@ -325,8 +330,16 @@ and cannot authorize a resolution.
 `ERROR [source_identity_conflict]`
 : An existing source ROWID has a different GUID, or a GUID reappeared under a
   new ROWID (Messages re-downloaded or restored). Stop scheduler/MCP/action
-  processes, preserve the whole deployment, and review whether Messages was
-  restored or replaced. Do not run `--full` or move only one mirror file.
+  processes, copy the whole `IMSG_DATA_DIR` to an owner-only encrypted backup,
+  and review whether Messages was restored or replaced. Do not run `--full` on
+  top of the existing mirror or move only one mirror file. If `IMSG_CHAT_DB`
+  pointed at the wrong file, restore the right path and rerun sync. If Apple
+  Messages genuinely rebuilt `chat.db` from iCloud and you want a clean mirror
+  of the new database while keeping the old archive backup offline, move the
+  entire `IMSG_DATA_DIR` directory aside as a unit (for example to an encrypted
+  archive folder outside `IMSG_DATA_DIR`), run `./setup.sh` to recreate an
+  empty owner-only `IMSG_DATA_DIR`, and run `.venv/bin/saidwhen-sync`, then
+  restart the scheduler and MCP host.
 
 `ERROR [chunk_history_loss]`
 : `--rebuild-local-index` found indexed chunks with no mirrored messages left

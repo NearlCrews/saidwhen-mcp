@@ -64,6 +64,28 @@ def _read_bounded(fd: int, max_bytes: int) -> bytes:
     return b"".join(chunks)
 
 
+def _dotenv_entries_valid(values: dict[str, str | None], label: str) -> bool:
+    """Reject parsed dotenv maps containing NUL bytes or lone UTF-16 surrogates."""
+    for key, value in values.items():
+        if "\x00" in key or (value is not None and "\x00" in value):
+            print(
+                f"Warning: refusing to load {label} (file contains a NUL byte).",
+                file=sys.stderr,
+            )
+            return False
+        try:
+            key.encode("utf-8")
+            if value is not None:
+                value.encode("utf-8")
+        except UnicodeEncodeError as e:
+            print(
+                f"Warning: refusing to load {label} (parse failed: {type(e).__name__}).",
+                file=sys.stderr,
+            )
+            return False
+    return True
+
+
 def _load_private_dotenv(path: Path) -> None:
     """Load an owner-only dotenv file without overriding process variables.
 
@@ -155,6 +177,8 @@ def _load_private_dotenv(path: Path) -> None:
             f"Warning: refusing to load {label} (parse failed: {type(e).__name__}).",
             file=sys.stderr,
         )
+        return
+    if not _dotenv_entries_valid(values, label):
         return
     for key, value in values.items():
         if not key or "=" in key:
@@ -554,10 +578,11 @@ def _parse_time_slots(raw: str) -> dict[str, str]:
     for pair in raw.split(","):
         if not pair.strip():
             continue
-        slot, _, value = (part.strip() for part in pair.partition("="))
+        raw_slot, _, value = (part.strip() for part in pair.partition("="))
+        slot = raw_slot.lower()
         if slot not in _BUILTIN_TIME_SLOTS or not _SLOT_TIME_RE.fullmatch(value):
             print(
-                "  Warning: invalid IMSG_ACTION_TIME_SLOTS; using the built-in table",
+                "Warning: invalid IMSG_ACTION_TIME_SLOTS; using the built-in table",
                 file=sys.stderr,
             )
             return dict(_BUILTIN_TIME_SLOTS)
@@ -573,11 +598,13 @@ ACTION_TIME_SLOTS: dict[str, str] = _parse_time_slots(
 def _parse_list_rules(raw: str) -> dict[str, str]:
     """Parse ``keyword=List`` pairs; keywords casefold, blanks are skipped."""
     rules: dict[str, str] = {}
-    for pair in raw.split(",")[:32]:
+    for pair in raw.split(","):
+        if len(rules) >= 32:
+            break
         keyword, _, list_name = pair.strip().partition("=")
         keyword = sanitize_untrusted_display(keyword, max_chars=80)
         list_name = sanitize_untrusted_display(list_name, max_chars=120)
-        if keyword and list_name and len(rules) < 32:
+        if keyword and list_name:
             rules[keyword.casefold()] = list_name
     return rules
 
@@ -657,14 +684,17 @@ SQLITE_BUSY_TIMEOUT_MS: int = _int_in_range(
 # ---------------------------------------------------------------------------
 
 
+_ZONEINFO_PATH_RE = re.compile(r"/zoneinfo(?:\.default|-posix|-leaps)?/(.+)$")
+
+
 def _zoneinfo_key_for_path(path: str) -> str | None:
     """Return the IANA key a zoneinfo file or link resolves to, if any."""
     try:
         resolved = os.path.realpath(path)
     except OSError:
         return None
-    marker = "/zoneinfo/"
-    return resolved.split(marker, 1)[1] if marker in resolved else None
+    match = _ZONEINFO_PATH_RE.search(resolved)
+    return match.group(1) if match else None
 
 
 def _system_timezone_name() -> str:
@@ -719,17 +749,19 @@ MIRROR_CONTACT_MAX_FIELD_CHARS: int = _int_in_range(
 INVALID_TIMESTAMP_TEXT = "invalid date"
 
 
-def format_ts(unix_ts: float) -> str:
+def format_ts(unix_ts: float | None) -> str:
     """Format a Unix timestamp as ``YYYY-MM-DD HH:MM TZ`` in the configured TZ.
 
-    The result is display-only. A value no calendar can represent (NaN, an
-    infinity, or a year outside 1..9999 from a corrupt source row) returns
-    :data:`INVALID_TIMESTAMP_TEXT` instead of raising, so one bad row cannot
-    abort a whole listing.
+    The result is display-only. A value no calendar can represent (``None``,
+    NaN, an infinity, or a year outside 1..9999 from a corrupt source row)
+    returns :data:`INVALID_TIMESTAMP_TEXT` instead of raising, so one bad row
+    cannot abort a whole listing.
     """
+    if unix_ts is None:
+        return INVALID_TIMESTAMP_TEXT
     try:
         return datetime.fromtimestamp(unix_ts, tz=TZ).strftime("%Y-%m-%d %H:%M %Z")
-    except (OverflowError, OSError, ValueError):
+    except (OverflowError, OSError, TypeError, ValueError):
         return INVALID_TIMESTAMP_TEXT
 
 
@@ -738,8 +770,11 @@ def _wall_time_candidates(value: datetime) -> dict[float, datetime]:
     candidates: dict[float, datetime] = {}
     for fold in (0, 1):
         candidate = value.replace(tzinfo=TZ, fold=fold)
-        timestamp = candidate.timestamp()
-        round_trip = datetime.fromtimestamp(timestamp, tz=TZ).replace(tzinfo=None)
+        try:
+            timestamp = candidate.timestamp()
+            round_trip = datetime.fromtimestamp(timestamp, tz=TZ).replace(tzinfo=None)
+        except (OverflowError, OSError, ValueError):
+            continue
         if round_trip == value:
             candidates[timestamp] = candidate
     return candidates
@@ -972,7 +1007,11 @@ def _validate_owned_path(path: Path, *, expected: str) -> os.stat_result | None:
     return st
 
 
-def _reject_symlink_components(path: Path) -> None:
+def _reject_symlink_components(
+    path: Path,
+    *,
+    error: type[RuntimeError] = RuntimeError,
+) -> None:
     """Reject existing symlinks anywhere in a private path.
 
     Checking only the final node is insufficient: ``data/link/private.db``
@@ -988,7 +1027,7 @@ def _reject_symlink_components(path: Path) -> None:
         except FileNotFoundError:
             break
         if stat.S_ISLNK(st.st_mode):
-            raise RuntimeError("refusing symlink component in private path")
+            raise error("refusing symlink component in private path")
 
 
 def _chmod_private(
@@ -1022,7 +1061,7 @@ def secure_dir(path: Path) -> Path:
 
 def secure_file(path: Path) -> Path:
     """Chmod an existing file to 0600 (owner read/write only)."""
-    _reject_symlink_components(path.parent)
+    _reject_symlink_components(path.parent, error=PrivateFileError)
     st = _validate_owned_path(path, expected="file")
     if st is None:
         return path
@@ -1033,7 +1072,7 @@ def secure_file(path: Path) -> Path:
 def open_private_lock(path: Path) -> TextIO:
     """Open an owner-only regular lockfile without following symlinks."""
     secure_dir(path.parent)
-    _reject_symlink_components(path.parent)
+    _reject_symlink_components(path.parent, error=PrivateFileError)
     try:
         fd = os.open(path, os.O_CREAT | os.O_RDWR | _SAFE_OPEN_FLAGS, 0o600)
     except OSError as e:
@@ -1063,7 +1102,7 @@ def read_private_json(path: Path, *, max_bytes: int = 1024 * 1024) -> object:
     if max_bytes < 1:
         raise ValueError("max_bytes must be positive")
 
-    _reject_symlink_components(path.parent)
+    _reject_symlink_components(path.parent, error=PrivateFileError)
     try:
         fd = os.open(path, os.O_RDONLY | _SAFE_OPEN_FLAGS)
     except FileNotFoundError:
@@ -1114,7 +1153,7 @@ def atomic_write_json(path: Path, data: dict[str, Any] | list[Any]) -> None:
     try:
         # mkstemp creates mode 0600 independently of the caller's umask.
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
+            json.dump(data, f, indent=2, allow_nan=False)
             f.write("\n")
             f.flush()
             os.fsync(f.fileno())
@@ -1196,7 +1235,7 @@ def apple_to_unix(apple_ts: float | None) -> float:
         return 0.0
     if apple_ts > APPLE_NS_THRESHOLD:
         apple_ts = apple_ts / 1e9
-    return apple_ts + APPLE_EPOCH_OFFSET
+    return float(apple_ts + APPLE_EPOCH_OFFSET)
 
 
 # ---------------------------------------------------------------------------

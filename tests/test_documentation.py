@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -15,10 +16,13 @@ CURRENT_DOCS = (
     ROOT / "README.md",
     ROOT / "AGENTS.md",
     ROOT / "CHANGELOG.md",
+    ROOT / "CODE_OF_CONDUCT.md",
     ROOT / "CONTRIBUTING.md",
     ROOT / "SECURITY.md",
     ROOT / "SUPPORT.md",
+    ROOT / ".github" / "PULL_REQUEST_TEMPLATE.md",
     ROOT / "skills" / "apple" / "saidwhen" / "SKILL.md",
+    ROOT / "skills" / "apple" / "saidwhen" / "references" / "conversation-analysis.md",
     ROOT / "docs" / "architecture.md",
     ROOT / "docs" / "host-setup.md",
     ROOT / "docs" / "operations.md",
@@ -108,18 +112,40 @@ def test_link_check_reports_a_missing_file_and_a_missing_heading(tmp_path):
     ]
 
 
+def test_all_tracked_markdown_files_are_classified():
+    git = shutil.which("git")
+    if git is None or not (ROOT / ".git").exists():
+        return
+    tracked = subprocess.run(
+        [git, "ls-files", "*.md"],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    ).stdout.splitlines()
+    classified = {path.relative_to(ROOT).as_posix() for path in (*CURRENT_DOCS, *HISTORICAL_DOCS)}
+    assert set(tracked) == classified
+
+
 def test_public_config_variables_are_present_in_env_example():
     source = (ROOT / "src" / "saidwhen" / "config.py").read_text(encoding="utf-8")
+    google_source = (ROOT / "src" / "saidwhen" / "integrations" / "google_api.py").read_text(
+        encoding="utf-8"
+    )
     pattern = re.compile(
-        r"(?:os\.getenv|_parse_bool|_parse_int|_parse_float|"
+        r"(?:os\.getenv|os\.environ\.get|_parse_bool|_parse_int|_parse_float|"
         r"_int_in_range|_float_in_range|_env_text|_bounded_env_text|_model_id|_region_code|_choice|"
         r"_optional_secret)"
         r'\(\s*"([A-Z][A-Z0-9_]+)"'
     )
     # Test-only/system settings are intentionally not advertised as
-    # user-tunable configuration.
-    internal = {"IMSG_SKIP_DOTENV", "TZ"}
-    public_variables = set(pattern.findall(source)) - internal
+    # user-tunable configuration; OPENROUTER_API_KEY is read only to warn
+    # that it is ignored.
+    internal = {"HOME", "IMSG_SCHEDULED_RUN", "IMSG_SKIP_DOTENV", "OPENROUTER_API_KEY", "TZ"}
+    public_variables = (
+        set(pattern.findall(source)) | set(pattern.findall(google_source))
+    ) - internal
 
     example = (ROOT / ".env.example").read_text(encoding="utf-8")
     documented = set(
@@ -128,8 +154,14 @@ def test_public_config_variables_are_present_in_env_example():
             example,
         )
     )
+    active = dict(re.findall(r"(?m)^([A-Z][A-Z0-9_]+)=(.*)$", example))
 
-    assert public_variables - documented == set()
+    assert public_variables == documented
+    assert active == {
+        "IMSG_ENABLE_SEMANTIC_INDEX": "0",
+        "IMSG_SHOW_MESSAGE_CONTENT": "0",
+        "IMSG_ACTIONS_ENABLED": "0",
+    }
 
 
 def _env_example_defaults() -> dict[str, str]:

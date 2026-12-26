@@ -10,6 +10,7 @@ re-extracts its description from bounded conversation context.
 from __future__ import annotations
 
 import contextlib
+import inspect
 import json
 import math
 import re
@@ -37,10 +38,12 @@ from saidwhen.actions.delivery import (
 from saidwhen.actions.extraction import (
     _RUN_REQUEST_BUDGET,
     Action,
+    ExtractionOutcome,
     ExtractionResponseError,
     _calendar_event_datetimes,
     _consume_request_budget,
     _create_bounded_response,
+    _extraction_disclosure_if_needed,
     _fenced_json,
     _private_response_options,
     _response_output_text,
@@ -128,7 +131,10 @@ def _change_candidates(
     if origin is None:
         return []
     chat_id, trigger_unix = origin
-    trigger_date = datetime.fromtimestamp(trigger_unix, config.TZ).date()
+    try:
+        trigger_date = datetime.fromtimestamp(trigger_unix, config.TZ).date()
+    except (OverflowError, OSError, ValueError):
+        return []
     rows = conn.execute(
         """
         SELECT substr(log.candidate_key,1,?) AS candidate_key,
@@ -184,7 +190,38 @@ def _change_candidates(
                 event_date=event_date_raw,
             )
         )
+    if len(candidates) > 1:
+        active = [
+            candidate
+            for candidate in candidates
+            if not _event_marked_cancelled_in_ledger(conn, candidate.event_id)
+        ]
+        if active:
+            return active
     return candidates
+
+
+def _event_marked_cancelled_in_ledger(conn: sqlite3.Connection, event_id: str) -> bool:
+    """Return whether a completed plan change already marked ``event_id`` cancelled."""
+    rows = conn.execute(
+        """
+        SELECT substr(payload_json,1,?) AS payload_json
+        FROM action_log
+        WHERE change_target_id = ? AND status = 'created'
+          AND payload_json IS NOT NULL AND LENGTH(payload_json)<=?
+        LIMIT 20
+        """,
+        (
+            _MAX_PERSISTED_ACTION_JSON_CHARS,
+            event_id,
+            _MAX_PERSISTED_ACTION_JSON_CHARS,
+        ),
+    ).fetchall()
+    return any(
+        (payload := _payload_object(row["payload_json"])) is not None
+        and payload.get("change_type") == "cancel"
+        for row in rows
+    )
 
 
 def _hint_tokens(text: str) -> set[str]:
@@ -274,6 +311,8 @@ def _tiebreak_change_target(
     enforces). Counts against the shared per-run request budget; exhaustion
     is an abstention without a request.
     """
+    if not config.ACTIONS_ENABLED:
+        return None
     if len(candidates) < 2:
         return 0 if candidates else None
     # Checked before any client is created, and again just before the request.
@@ -286,6 +325,7 @@ def _tiebreak_change_target(
     backend = openai_client.get_completion_backend()
     if backend is None:
         return None
+    _extraction_disclosure_if_needed()
     plans = [
         {
             "index": index,
@@ -414,6 +454,9 @@ _CANCEL_MARKER = "[cancelled?] "
 _NOTE_STAMP = " per message on "
 
 
+_DANGLING_NOTE_ENTITY_RE = re.compile(r"&[A-Za-z0-9#]*$")
+
+
 def _appended_note(existing: str, note_line: str, *, applied: bool = False) -> str:
     """Append one sanitized note line without doubling the untrusted prefix.
 
@@ -430,9 +473,14 @@ def _appended_note(existing: str, note_line: str, *, applied: bool = False) -> s
         applied and last.rpartition(_NOTE_STAMP)[0] == line.rpartition(_NOTE_STAMP)[0]
     ):
         return base
-    budget = 2000 - len(line) - 1
+    budget = max(0, 2000 - len(line) - 1)
     if len(base) > budget:
-        base = base[: max(0, budget)]
+        trimmed = base[:budget]
+        if base[budget : budget + 1] != ";":
+            entity_tail = _DANGLING_NOTE_ENTITY_RE.search(trimmed)
+            if entity_tail and ";" in base[entity_tail.start() : entity_tail.start() + 10]:
+                trimmed = trimmed[: entity_tail.start()]
+        base = trimmed
     return f"{base}\n{line}" if base else line
 
 
@@ -507,7 +555,8 @@ def _finalize_change_row(
     except (sqlite3.Error, RuntimeError) as e:
         # Undo the half-applied completion first: the review marker below
         # commits, and must not carry a target ID or a moved schedule with it.
-        conn.rollback()
+        if conn.in_transaction:
+            conn.rollback()
         print(
             f"  PATCH completed but its local status could not be saved "
             f"({_safe_extraction_error(e)})",
@@ -522,6 +571,10 @@ def _finalize_change_row(
                 file=sys.stderr,
             )
         return False
+    except BaseException:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
     return True
 
 
@@ -632,6 +685,8 @@ def _change_patch_body(
     summary = str(event.get("summary") or "")
     stamp = datetime.now(config.TZ).strftime("%Y-%m-%d")
     existing = str(event.get("description") or "")
+    if summary.startswith(_CANCEL_MARKER) and action.change_type != "cancel":
+        return None, "target event is marked cancelled"
     if action.change_type == "cancel":
         if summary.startswith(_CANCEL_MARKER):
             return None, None
@@ -927,7 +982,7 @@ def _fetch_messages_around(
     try:
         conn = db.get_conn()
         rows = conn.execute(
-            bursts.MESSAGE_SELECT
+            bursts.message_select_sql()
             + """
             WHERE m.chat_id = ?
               AND m.text IS NOT NULL
@@ -956,7 +1011,14 @@ def _fetch_messages_around(
         contacts = bursts.contact_names_for_rows(conn, rows)
     except sqlite3.Error as e:
         raise RuntimeError("backfill context identity read failed") from e
-    result = [bursts.row_to_message_dict(row, contacts, is_context=False) for row in rows]
+    result = [
+        bursts.row_to_message_dict(
+            row,
+            contacts,
+            is_context=len(str(row["text"] or "")) < config.ACTION_MIN_CHARS,
+        )
+        for row in rows
+    ]
     if truncated:
         for message in result:
             message["context_truncated"] = True
@@ -1141,9 +1203,19 @@ def backfill_event(event_id: str, *, dry_run: bool = False) -> int:
     print(f"  Found {len(msgs)} message(s) in burst window")
 
     burst_list = bursts.group_into_bursts(msgs, gap_min=bursts.DEFAULT_GAP_MIN)
-    actions = extract_actions(burst_list)
+    outcome = ExtractionOutcome()
+    if "outcome" in inspect.signature(extract_actions).parameters:
+        actions = extract_actions(burst_list, outcome=outcome)
+    else:
+        actions = extract_actions(burst_list)
     if not actions:
-        print("  Extraction returned no actionable items; aborting.", file=sys.stderr)
+        if outcome.failed:
+            print(
+                "  Extraction failed before returning an authoritative answer; aborting.",
+                file=sys.stderr,
+            )
+        else:
+            print("  Extraction returned no actionable items; aborting.", file=sys.stderr)
         return 7
 
     matches = _matching_actions_for_event(
@@ -1162,7 +1234,14 @@ def backfill_event(event_id: str, *, dry_run: bool = False) -> int:
 
     new_desc = _sanitize_arg(chosen.description, max_len=500)
     display_sender, sender = _action_source_identity(chosen)
-    excerpt, backref = _action_excerpt_and_backref(chosen.trigger_rowid)
+    try:
+        excerpt, backref = _action_excerpt_and_backref(chosen.trigger_rowid)
+    except (sqlite3.Error, RuntimeError) as e:
+        print(
+            f"  Message excerpt lookup failed ({_safe_extraction_error(e)}); aborting.",
+            file=sys.stderr,
+        )
+        return 6
     new_desc_full = _assemble_calendar_notes(
         new_desc,
         sender,

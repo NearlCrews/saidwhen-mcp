@@ -21,7 +21,10 @@ def google_api_module(tmp_path, monkeypatch):
 
     importlib.reload(google_api)
     google_api._reset_for_tests()
-    return google_api
+    yield google_api
+    google_api._reset_for_tests()
+    monkeypatch.undo()
+    importlib.reload(google_api)
 
 
 def _write_client_secret(dirpath: Path) -> Path:

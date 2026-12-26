@@ -144,10 +144,12 @@ def _parse_action_schedule(
         return None
     if start_time is None and time_slot is not None and date:
         start_time = config.ACTION_TIME_SLOTS[time_slot]
-        if end_time is None:
+        if end_time is None and change_type != "reschedule":
             hour, minute = (int(part) for part in start_time.split(":"))
-            end_minutes = min(hour * 60 + minute + 120, 23 * 60 + 59)
-            end_time = f"{end_minutes // 60:02d}:{end_minutes % 60:02d}"
+            start_minutes = hour * 60 + minute
+            end_minutes = min(start_minutes + 120, 23 * 60 + 59)
+            if end_minutes > start_minutes:
+                end_time = f"{end_minutes // 60:02d}:{end_minutes % 60:02d}"
     if end_time and not start_time:
         return None
     try:
@@ -330,6 +332,8 @@ def _action_payload_signature(action: Action) -> str:
         payload["location"] = _sanitize_arg(action.location, max_len=120)
     if action.change_type:
         payload["change_type"] = action.change_type
+        if action.change_target_hint:
+            payload["change_target_hint"] = _sanitize_arg(action.change_target_hint, max_len=160)
     if sink_type == "calendar_event":
         if not action.date:
             if action.change_type not in _DATELESS_CHANGE_TYPES:
@@ -510,9 +514,9 @@ def fetch_new_messages(
 
         if revision_rows:
             revision_rowids = [int(row["rowid"]) for row in revision_rows]
-            placeholders = db._sql_placeholders(revision_rowids)
+            placeholders = db.sql_placeholders(revision_rowids)
             rows = conn.execute(
-                bursts.MESSAGE_SELECT
+                bursts.message_select_sql()
                 + f"""
                 WHERE m.rowid IN ({placeholders})
                   AND {_TRIGGER_FILTER_SQL}
@@ -525,7 +529,7 @@ def fetch_new_messages(
             ).fetchall()
         else:
             rows = conn.execute(
-                bursts.MESSAGE_SELECT
+                bursts.message_select_sql()
                 + f"""
                 WHERE {_TRIGGER_FILTER_SQL}
                   {boundary_sql}
@@ -1180,7 +1184,10 @@ def _response_output_text(response: Any) -> str:
         raise ExtractionAnswerError("model response was incomplete")
     if status != "completed":
         raise ExtractionResponseError("model response was not completed")
-    content = getattr(response, "output_text", None)
+    try:
+        content = getattr(response, "output_text", None)
+    except (AttributeError, TypeError):
+        raise ExtractionResponseError("model response output was malformed") from None
     if not isinstance(content, str) or not content.strip():
         # A refusal arrives as a completed response without output text.
         raise ExtractionAnswerError("model response text was empty")
@@ -1268,7 +1275,7 @@ def _create_bounded_response(
         raise TimeoutError("action extraction runtime budget exhausted")
     try:
         return openai_client.without_retries(client, timeout_seconds).responses.create(**request)
-    except (json.JSONDecodeError, UnicodeDecodeError):
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
         # The SDK lets these out when the reply itself is cut off or garbled.
         # That says nothing about the message, so it is a provider failure.
         # ``from None``: the original error carries the reply's text.

@@ -44,7 +44,7 @@ def test_single_oversized_result_returns_bounded_error(monkeypatch):
 
 
 def test_no_results_field_passthrough():
-    p = {"count": 0, "results": []}
+    p = {"status": "ok"}
     out = mcp_server._clamp_response(p)
     assert out is p
 

@@ -14,6 +14,7 @@ separate from semantic search.
 - [How an answer is checked](#how-an-answer-is-checked)
 - [What is written](#what-is-written)
 - [Writes that wait](#writes-that-wait)
+- [Late scans](#late-scans)
 - [Repeated messages](#repeated-messages)
 - [Plan changes](#plan-changes)
 - [Backfilling event descriptions](#backfilling-event-descriptions)
@@ -281,6 +282,9 @@ scanner created for it instead of creating a sibling.
   reschedule or relocation may first spend one bounded model call to pick
   among the candidate events; an ambiguous cancellation always parks without
   one.
+- In `--dry-run`, previewing an eligible plan change still reads the target
+  event from Google Calendar (requiring `IMSG_CALENDAR_ID` and Calendar
+  authorization) and suppresses only the `PATCH`.
 
 With the setting off, detected changes park in `--review-actions`.
 

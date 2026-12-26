@@ -3,9 +3,9 @@
 # there unless LanceDB is built locally from source.
 lancedb==0.42.1; sys_platform != "darwin" or platform_machine != "x86_64"
 pyarrow==27.0.0
-openai==3.74.1
-httpx2==2.18.1
-mcp==2.4.0
+openai==3.76.1
+httpx2==2.18.2
+mcp==2.4.1
 pydantic==2.14.4
 python-dotenv==1.2.4
 # Reads address-book phone numbers into E.164, offline (IMSG_DEFAULT_REGION).

@@ -62,10 +62,11 @@ so `Al` finds "Al Example" rather than "Sally Example":
 - **Settling an ambiguous name.** Each `resolve_contact` candidate reports
   `last_message` (local time, or null) and `message_count`: the newest
   message and the number of messages in the one-on-one chat with that
-  person, tapbacks excluded, the same figures `conversation_stats` reports by
-  default. Candidates are ordered by `last_message`, newest first, then
-  people never messaged, then by name and identity key, so the order and the
-  candidate cap are deterministic.
+  person, tapbacks excluded (retracted rows remain counted, matching
+  `conversation_stats`). Candidates are ordered by `last_message`, newest
+  first, then people never messaged, then by name and identity key, so the
+  order and the candidate cap are deterministic. `total_available` reports
+  the full number of matching people when `candidates` is capped.
 - **Browsing.** `list_contacts` filters by a folded substring of a name or
   alias, or by a substring of an address.
 
@@ -92,7 +93,7 @@ how it was read:
 | --- | --- |
 | `exact` | The query as written; every keyword is required. |
 | `all_terms` | The punctuation in the query is not valid FTS5 syntax (`Luigi's`, `wi-fi`, `3:30`), so each word was quoted. Every keyword is still required, and quoted phrases, `AND`, `OR`, `NOT`, parentheses, and a trailing `*` keep their meaning. |
-| `any_terms` | No message has every keyword, so any keyword that is not a filler word counts. |
+| `any_terms` | No message has every keyword, so any keyword that is not a filler word counts (words of 4 or more characters also match prefixes). |
 
 What a query excludes with `NOT` stays excluded in every retry. A query with
 `NOT` is not retried at all when it is unclear what `NOT` covers: an
@@ -149,7 +150,7 @@ Every successful result is a JSON object. The fields a caller should read:
 | `hint` | On an empty first search page, how to retry. |
 | `pagination_truncated` | More rows exist, but the next page would pass the largest offset: 100,000, or `max_offset` in semantic and hybrid mode. `next_offset` is null. Narrow the query, dates, or contact; a semantic or hybrid search can also use `mode="local"`. |
 | `max_offset` | Semantic and hybrid only: the largest offset that mode can page to. |
-| `chat_id`, `message_id` | On each search hit: the chat it belongs to and, for local hits, the message. `get_conversation` accepts the `chat_id` to read exactly that chat, group chats included, with `contact` naming someone in it. |
+| `chat_id`, `message_id` | On each search hit: the chat it belongs to (omitted only on a rare orphaned message with no chat join) and, for local hits, the message. `get_conversation` accepts the `chat_id` to read exactly that chat, group chats included, with `contact` naming someone in it. |
 | `body_truncated` | A message body was shortened. If the whole page would exceed the response size cap, a smaller `limit` returns more of it. No call returns more than 16,000 UTF-8 bytes of one body: 16,000 plain English characters, fewer in other scripts. |
 | `*_truncated` | A nested list (candidates, addresses, aliases, attachment types) was cut at its cap. |
 

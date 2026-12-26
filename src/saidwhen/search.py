@@ -23,6 +23,7 @@ import os
 import re
 import sqlite3
 import sys
+import threading
 from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast, get_args
@@ -171,8 +172,8 @@ def _validate_scope(value: object) -> ThreadScope:
 def _identity_limits(max_candidates: object, max_values: object) -> tuple[int, int]:
     """Validate the two caps of a contact-identity lookup before storage opens."""
     return (
-        _contacts._bounded_limit(max_candidates, name="max_identity_candidates"),
-        _contacts._bounded_limit(max_values, name="max_identity_values"),
+        _contacts.bounded_limit(max_candidates, name="max_identity_candidates"),
+        _contacts.bounded_limit(max_values, name="max_identity_values"),
     )
 
 
@@ -192,13 +193,13 @@ def _resolve_participants(participants: str, names: Mapping[str, str]) -> str:
     shown as it is stored.
     """
     return db.join_participant_names(
-        [names.get(handle, handle) for handle in db._split_handles(participants)]
+        [names.get(handle, handle) for handle in db.split_handles(participants)]
     )
 
 
 def _build_name_cache(mirror: sqlite3.Connection, participants: Iterable[str]) -> dict[str, str]:
     """Resolve every handle in the given ``participants`` strings with one lookup."""
-    handles = {handle for value in participants for handle in db._split_handles(value)}
+    handles = {handle for value in participants for handle in db.split_handles(value)}
     return db.get_contact_names(mirror, sorted(handles))
 
 
@@ -228,6 +229,7 @@ def _result_score(r: dict[str, Any]) -> str:
     return f"{max(0.0, min(1.0, 1.0 - x / 2.0)):.3f}"
 
 
+_lance_cache_lock = threading.Lock()
 _lance_table_cache: Table | None = None
 _lance_health_version: float | None = None
 _lance_health_initialized = False
@@ -333,38 +335,42 @@ def _existing_lance_row_count() -> int | None:
 
 def _get_lance_table() -> Table | None:
     global _lance_table_cache
-    blocked, health_version = _semantic_index_health(db.get_conn())
+    conn = db.get_conn()
+    blocked, health_version = _semantic_index_health(conn)
     if blocked:
         print(
             "Warning: semantic index is incomplete or under maintenance",
             file=sys.stderr,
         )
         return None
-    _refresh_lance_cache_health(health_version)
+    with _lance_cache_lock:
+        _refresh_lance_cache_health(health_version)
+        cached_table = _lance_table_cache
     try:
-        table = _lance_table_cache
-        if table is None:
-            table = _open_existing_lance_table()
+        table = cached_table if cached_table is not None else _open_existing_lance_table()
         actual_rows = int(table.count_rows())
         expected_rows = int(
-            db.get_conn().execute("SELECT COUNT(*) FROM chunks WHERE embedded=1").fetchone()[0]
+            conn.execute("SELECT COUNT(*) FROM chunks WHERE embedded=1").fetchone()[0]
         )
         if actual_rows != expected_rows:
-            _lance_table_cache = None
+            with _lance_cache_lock:
+                _lance_table_cache = None
             print(
                 "Warning: semantic index row count does not match the authoritative mirror",
                 file=sys.stderr,
             )
             return None
-        fingerprint_matches, _ = _embedding_fingerprint_state(db.get_conn())
+        fingerprint_matches, _ = _embedding_fingerprint_state(conn)
         if actual_rows > 0 and fingerprint_matches is not True:
-            _lance_table_cache = None
+            with _lance_cache_lock:
+                _lance_table_cache = None
             print(
                 "Warning: semantic index embedding configuration is missing or stale",
                 file=sys.stderr,
             )
             return None
-        _lance_table_cache = table
+        with _lance_cache_lock:
+            _lance_table_cache = table
         return table
     except (
         FileNotFoundError,
@@ -394,9 +400,10 @@ def _get_query_embedding(text: str) -> list[float] | None:
 
 
 # "past week" means "past 1 week"; "last week/month/year" (calendar periods)
-# are matched before this pattern.
+# are matched before this pattern. Unnumbered plurals ("last weeks") and zero
+# counts ("past 0 days") are rejected.
 _RELATIVE_N_RE = re.compile(
-    r"(?:past|last)\s+(?:(\d+)\s+)?(day|week|month|year)s?",
+    r"(?:past|last)\s+(?:([1-9]\d*)\s+(day|week|month|year)s?|(day|week|month|year))",
     re.IGNORECASE,
 )
 
@@ -448,7 +455,7 @@ def _counted_relative_date(low: str, now: datetime) -> float | None:
     if not m:
         return None
     n = int(m.group(1) or 1)
-    unit = m.group(2).lower()
+    unit = (m.group(2) or m.group(3)).lower()
     try:
         if unit == "day":
             dt = now - timedelta(days=n)
@@ -489,7 +496,13 @@ def _absolute_date(raw: str) -> float:
         except ValueError as e:
             raise ValueError(f"Cannot parse date ({e})") from e
 
-    for fmt in ("%Y-%m-%d", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M"):
+    for fmt in (
+        "%Y-%m-%d",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+    ):
         try:
             parsed = config.parse_naive_datetime(raw, fmt)
         except ValueError:
@@ -696,7 +709,7 @@ _FALLBACK_STOPWORDS = frozenset(
 )
 _FALLBACK_MAX_TERMS = 12
 _FALLBACK_PREFIX_MIN_CHARS = 4
-_FTS_TOKEN_RE = re.compile(r"\w+")
+_FTS_TOKEN_RE = re.compile(r"[^\W_]+")
 # FTS5 reads these uppercase words as operators wherever they stand alone, so
 # ``dinner*NOT friday`` excludes just as ``dinner NOT friday`` does.
 _FTS_OPERATOR = r"\b(?:AND|OR|NOT)\b"
@@ -712,8 +725,11 @@ _FTS_LEXER_RE = re.compile(
 # From the first to the last character the tokenizer would index.
 _FTS_SEARCHABLE_RE = re.compile(r"[^\W_](?:.*[^\W_])?", re.DOTALL)
 # Quoting these would exclude less than the caller asked for: a proximity group
-# becomes plain words, and the column of a ``name:word`` filter a word to match.
-_FTS_SPECIAL_SYNTAX_RE = re.compile(rf"{_FTS_NEAR_GROUP}|[^\W\d_]\w*[\s}}]*:")
+# (including FTS3/4 ``NEAR/N``), an FTS5 ``+`` phrase concatenation, or the
+# column of a ``name:word`` filter.
+_FTS_SPECIAL_SYNTAX_RE = re.compile(
+    rf"{_FTS_NEAR_GROUP}|\bNEAR\s*/|[^\W\d_]\w*[\s}}]*:|(?<=\S)\s*\+\s*(?=\S)|^\s*\+|\+\s*$"
+)
 # Deeper nesting would overflow the FTS5 parser's own stack.
 _MAX_QUERY_NESTING = 20
 
@@ -816,6 +832,8 @@ def _read_retry_query(query: str) -> _RetryQuery | None:
             group.alternatives[-1].append(operand)
             if kind != "close" and not group.excluded:
                 words.extend(_FTS_TOKEN_RE.findall(text))
+    if groups[0].negate_next:
+        return None
     return _RetryQuery(groups[0].expression(), excluded, words)
 
 
@@ -895,12 +913,14 @@ def _search_sqlite_fts(
     where = ["m.text IS NOT NULL", "m.text != ''", *window_clauses]
     filter_params: list[Any] = [*window_params]
     if handles:
-        placeholders = db._sql_placeholders(handles)
+        handles_sql, handle_params = db.sql_in_list(handles)
+        sender_sql, sender_params = db.sql_in_list(handles)
         where.append(
-            "EXISTS (SELECT 1 FROM chat_participants cp "
-            f"WHERE cp.chat_id=m.chat_id AND cp.handle IN ({placeholders}))"
+            "(EXISTS (SELECT 1 FROM chat_participants cp "
+            f"WHERE cp.chat_id=m.chat_id AND cp.handle IN {handles_sql}) "
+            f"OR m.sender_handle IN {sender_sql})"
         )
-        filter_params.extend(handles)
+        filter_params.extend([*handle_params, *sender_params])
     match_where = " AND ".join(["messages_fts MATCH ?", *where])
     sql = f"""
         SELECT m.rowid, m.chat_id, m.date_unix, m.is_from_me,
@@ -1028,7 +1048,27 @@ def _search_hybrid(
         bounded = ranked_query.limit(fetch_limit)
         if lance_filter:
             bounded = bounded.where(lance_filter)
-        ranking: list[dict[Any, Any]] = bounded.to_list(timeout=_LANCE_QUERY_TIMEOUT)
+        try:
+            ranking: list[dict[Any, Any]] = bounded.to_list(timeout=_LANCE_QUERY_TIMEOUT)
+        except (ValueError, RuntimeError) as err:
+            # Older LanceDB FTS indexes built without ``with_position=True``
+            # reject double-quoted phrase queries; fall back to unquoted terms
+            # rather than discarding valid vector results.
+            if ranked_query is text_query and "position is not found" in str(err).casefold():
+                unquoted = " ".join(query.replace('"', " ").split())
+                if not unquoted:
+                    ranking = []
+                else:
+                    fallback_q = (
+                        table.search(unquoted, query_type="fts")
+                        .select([*_LANCE_RESULT_COLUMNS, "_score"])
+                        .limit(fetch_limit)
+                    )
+                    if lance_filter:
+                        fallback_q = fallback_q.where(lance_filter)
+                    ranking = fallback_q.to_list(timeout=_LANCE_QUERY_TIMEOUT)
+            else:
+                raise
         for rank, row in enumerate(ranking, start=1):
             chunk_id = row.get("chunk_id") if isinstance(row, dict) else None
             if not isinstance(chunk_id, str):
@@ -1260,7 +1300,7 @@ def _format_lance_results(
     chat_names: dict[str, str] = {}
     chat_participants: dict[str, str] = {}
     if chat_ids:
-        placeholders = db._sql_placeholders(chat_ids)
+        placeholders = db.sql_placeholders(chat_ids)
         for row in mirror.execute(
             f"SELECT chat_id,substr(display_name,1,1024) AS display_name,"
             f"substr(participants,1,{_MAX_RESULT_PARTICIPANTS_CHARS}) AS participants "
@@ -1276,7 +1316,11 @@ def _format_lance_results(
         display_chat_id = result.get("chat_id")
         participants_raw = chat_participants.get(str(display_chat_id), "")
         group_name = chat_names.get(str(display_chat_id), "") if display_chat_id else ""
-        text = result.get("text", "")
+        raw_text = str(result.get("text") or "")
+        text_truncated = (
+            bool(result.get("text_truncated")) or len(raw_text) > _MAX_RESULT_TEXT_CHARS
+        )
+        text = raw_text[:_MAX_RESULT_TEXT_CHARS]
         start_date_unix = result.get("start_date_unix", 0)
         end_date_unix = result.get("end_date_unix", 0)
         formatted.append(
@@ -1290,7 +1334,7 @@ def _format_lance_results(
                 "relative_time": _relative_time(start_date_unix),
                 "score": _result_score(result),
                 "text": text,
-                "text_truncated": bool(result.get("text_truncated")),
+                "text_truncated": text_truncated,
                 "effective_mode": effective_mode,
                 "external_api_used": external_api_used,
             }
@@ -1442,9 +1486,9 @@ def _search_semantic(
             "IMSG_ENABLE_SEMANTIC_INDEX=1 explicitly.",
             "semantic_unavailable",
         )
-    # Exact participant handles resolve to authoritative mirror chat IDs.
+    # Exact participant or historical-sender handles resolve to mirror chat IDs.
     contact_chat_ids = (
-        None if contact_handles is None else db.chats_with_handles(mirror, contact_handles)
+        None if contact_handles is None else db.chats_showing_handles(mirror, contact_handles)
     )
     if contact_chat_ids == []:
         # The contact shares no chat, so nothing is embedded or queried.
@@ -1575,7 +1619,9 @@ def _search_semantic_locked(
 
 
 def _encode_cursor(date_unix: float, rowid: int) -> str:
-    raw = json.dumps([date_unix, rowid], separators=(",", ":")).encode()
+    safe_date = _safe_float(date_unix)
+    cursor_date = 0.0 if safe_date is None else safe_date
+    raw = json.dumps([cursor_date, rowid], separators=(",", ":"), allow_nan=False).encode()
     return base64.urlsafe_b64encode(raw).decode().rstrip("=")
 
 
@@ -1619,6 +1665,12 @@ def _attachment_type_list(value: Any) -> list[str]:
 def _format_conversation_page_row(row: sqlite3.Row, sender_names: dict[str, str]) -> dict[str, Any]:
     """Render one authoritative message row for raw conversation pagination."""
     sender = _sender_label(row["is_from_me"], row["sender_handle"], sender_names)
+    is_reaction = row["associated_message_guid"] is not None and message_types.is_tapback_type(
+        row["associated_message_type"]
+    )
+    raw_edited = row["date_edited"]
+    raw_retracted = row["date_retracted"]
+    raw_reaction_type = row["associated_message_type"]
     return {
         "message_id": row["rowid"],
         "guid": str(row["guid"] or "")[:512],
@@ -1631,23 +1683,20 @@ def _format_conversation_page_row(row: sqlite3.Row, sender_names: dict[str, str]
         "text": row["text"] or "",
         "text_truncated": bool(row["text_truncated"]),
         "service": str(row["service"] or "")[:128] or None,
-        "date_edited": row["date_edited"],
-        "date_retracted": row["date_retracted"],
-        "edited_at": (
-            config.format_ts(config.apple_to_unix(row["date_edited"]))
-            if row["date_edited"]
-            else None
-        ),
+        "date_edited": raw_edited or None,
+        "date_retracted": raw_retracted or None,
+        "edited_at": (config.format_ts(config.apple_to_unix(raw_edited)) if raw_edited else None),
         "retracted_at": (
-            config.format_ts(config.apple_to_unix(row["date_retracted"]))
-            if row["date_retracted"]
-            else None
+            config.format_ts(config.apple_to_unix(raw_retracted)) if raw_retracted else None
         ),
         # The shared reaction classification; replies remain visible.
-        "is_reaction": row["associated_message_guid"] is not None
-        and message_types.is_tapback_type(row["associated_message_type"]),
+        "is_reaction": is_reaction,
         "reaction_target_guid": (str(row["associated_message_guid"] or "")[:512] or None),
-        "reaction_type": row["associated_message_type"],
+        "reaction_type": (
+            raw_reaction_type
+            if row["associated_message_guid"] is not None and raw_reaction_type
+            else None
+        ),
         "effect": str(row["expressive_send_style_id"] or "")[:512] or None,
         "attachment_types": _attachment_type_list(row["attachment_types"]),
         "attachment_types_truncated": bool(row["attachment_types_truncated"]),
@@ -1722,8 +1771,9 @@ def get_conversation_page(
     if selected_chat_id is None:
         chat_ids = db.chats_with_handles(mirror, handles, scope=validated_scope)
     else:
-        # Only a chat the resolved person takes part in may be opened by id.
-        if selected_chat_id not in db.chats_with_handles(mirror, handles, scope="all"):
+        # Only a chat the resolved person participates in or sent messages in
+        # (for example before leaving a group) may be opened by id.
+        if selected_chat_id not in db.chats_showing_handles(mirror, handles):
             return {
                 "error": {
                     "code": "unknown_chat",
@@ -1761,7 +1811,9 @@ def get_conversation_page(
     params = list(base_params)
     if cursor_values is not None:
         cursor_date, cursor_rowid = cursor_values
-        where.append("(m.date_unix < ? OR (m.date_unix = ? AND m.rowid < ?))")
+        where.append(
+            "(COALESCE(m.date_unix, 0.0) < ? OR (COALESCE(m.date_unix, 0.0) = ? AND m.rowid < ?))"
+        )
         params.extend([cursor_date, cursor_date, cursor_rowid])
 
     sql = f"""
@@ -1778,7 +1830,7 @@ def get_conversation_page(
                    AS attachment_types_truncated
         FROM messages m
         WHERE {" AND ".join(where)}
-        ORDER BY m.date_unix DESC, m.rowid DESC
+        ORDER BY COALESCE(m.date_unix, 0.0) DESC, m.rowid DESC
         LIMIT ? OFFSET ?
     """
     # A cursor is never combined with a non-zero offset (rejected above).
@@ -1984,9 +2036,7 @@ def find_unreplied(days: int = 3, limit: int = 20, offset: int = 0) -> list[dict
         f"""
         SELECT latest.chat_id,latest.rowid,latest.date_unix,
                substr(latest.sender_handle,1,512) AS sender_handle,
-               substr(latest.text,1,240) AS text,
-               latest.is_from_me,
-               substr(c.participants,1,{_MAX_RESULT_PARTICIPANTS_CHARS}) AS participants
+               substr(latest.text,1,240) AS text
         FROM chats c
         JOIN messages latest ON latest.rowid={_latest_visible_message_sql()}
         WHERE latest.is_from_me=0 AND latest.date_unix <= ?
@@ -2049,8 +2099,12 @@ def _mention_rows(
     # A name is literal text, never FTS syntax ("Sam OR Bram" is one phrase), so
     # the quoted phrase cannot raise a query-syntax error; a real FTS fault
     # surfaces instead of silently degrading to a table scan.
-    window_clauses, window_params = _date_window("date_unix", after_ts, before_ts)
-    where = ["messages_fts MATCH ?", *window_clauses]
+    window_clauses, window_params = _date_window("messages.date_unix", after_ts, before_ts)
+    where = [
+        "messages_fts MATCH ?",
+        message_types.non_tapback_sql("messages"),
+        *window_clauses,
+    ]
     params: list[Any] = [_fts_phrase(contact), *window_params]
     return mirror.execute(
         f"""
@@ -2136,8 +2190,9 @@ def get_conversation(
         raw_rows = _raw_conversation_rows(mirror, chat_ids, after_ts, before_ts, page_limit)
         return _format_conversation_messages(mirror, raw_rows, is_direct=True)
 
-    # Only contacts with no shared chat fall back to name mentions.
-    mentions = _mention_rows(mirror, contact, after_ts, before_ts, page_limit)
+    # Only contacts with no direct chat fall back to name mentions.
+    mention_name = str(_matched["name"]) if _matched and _matched.get("name") else contact
+    mentions = _mention_rows(mirror, mention_name, after_ts, before_ts, page_limit)
     return _format_conversation_messages(mirror, mentions, is_direct=False)
 
 
@@ -2170,11 +2225,12 @@ def list_contacts_page(
             "AND instr(FOLD_NAME(substr(ca.alias,1,?)),?)>0)"
         )
         params = [field_chars, name_key, q, field_chars, name_key]
-        phone_digits = _contacts.phone_query_digits(q)
-        if phone_digits is not None:
-            # "(555) 123-4567" must match the stored "+15551234567".
-            where += " OR instr(c.address,?)>0"
-            params.append(phone_digits)
+        phone = _contacts.phone_query_forms(q)
+        if phone is not None:
+            # "(555) 123-4567" and national/international prefix forms must
+            # match the stored "+15551234567" / "+447700900123".
+            where += " OR c.address=? OR instr(c.address,?)>0"
+            params.extend(phone)
     # The page counts its own filtered set, so the filter is evaluated once.
     rows = mirror.execute(
         f"""
@@ -2201,7 +2257,7 @@ def list_contacts_page(
     aliases: dict[str, list[dict[str, Any]]] = {address: [] for address in addresses}
     alias_totals: dict[str, int] = dict.fromkeys(addresses, 0)
     if addresses:
-        placeholders = db._sql_placeholders(addresses)
+        placeholders = db.sql_placeholders(addresses)
         for alias in mirror.execute(
             f"""
             WITH ranked_aliases AS (
@@ -2288,7 +2344,7 @@ def _print_results(results: list[dict[str, Any]], *, verbose: bool = False) -> N
             chunk_id = config.sanitize_untrusted_display(r.get("chunk_id", ""), max_chars=256)
             print(f"  Chunk: {chunk_id}")
         print()
-        text = r.get("text", "")
+        text = (r.get("text") or "")[:_MAX_RESULT_TEXT_CHARS]
         if config.SHOW_MESSAGE_CONTENT:
             for line in text.split("\n"):
                 safe_line = config.sanitize_untrusted_display(
@@ -2483,7 +2539,7 @@ def main() -> int:
         return 0
 
     if args.contacts:
-        _print_contacts(list_contacts_page(limit=args.limit)["results"])
+        _print_contacts(list_contacts_page(limit=args.limit, query=args.query)["results"])
         return 0
 
     if args.conversation:

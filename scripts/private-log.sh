@@ -4,8 +4,15 @@
 # ``umask 077``, and PROJECT_DIR.
 
 reject_symlink_components() {
-    component=$1
-    while [ "$component" != "/" ] && [ -n "$component" ]; do
+    local component=$1
+    case "$component" in
+        /*) ;;
+        *)
+            echo "Refusing non-absolute private path: $component" >&2
+            return 1
+            ;;
+    esac
+    while [ "$component" != "/" ] && [ "$component" != "." ] && [ -n "$component" ]; do
         if [ -L "$component" ]; then
             echo "Refusing symlink component in private path: $component" >&2
             return 1
@@ -15,25 +22,25 @@ reject_symlink_components() {
 }
 
 ensure_owned_directory() {
-    private_dir=$1
-    reject_symlink_components "$private_dir"
+    local private_dir=$1
+    reject_symlink_components "$private_dir" || return 1
     if [ -e "$private_dir" ] && [ ! -d "$private_dir" ]; then
         echo "Refusing non-directory private path: $private_dir" >&2
         return 1
     fi
-    mkdir -p "$private_dir"
+    mkdir -p "$private_dir" || return 1
     if [ "$(/usr/bin/stat -f '%u' "$private_dir")" != "$(id -u)" ]; then
         echo "Refusing private directory owned by another user: $private_dir" >&2
         return 1
     fi
-    chmod 700 "$private_dir"
+    chmod 700 "$private_dir" || return 1
 }
 
 # resolve_private_log_dir: print the scheduler log directory. config.py owns
 # IMSG_LOG_DIR (project .env included); without the project Python, use the
 # process environment and the built-in default.
 resolve_private_log_dir() {
-    project_python="$PROJECT_DIR/.venv/bin/python"
+    local project_python="$PROJECT_DIR/.venv/bin/python"
     if [ -x "$project_python" ] && [ -f "$PROJECT_DIR/src/saidwhen/config.py" ]; then
         (cd "$PROJECT_DIR" && "$project_python" -c 'from saidwhen import config; print(config.LOG_DIR)')
     else
@@ -66,6 +73,7 @@ require_project_entry() {
 # runner writes to it. The installed LaunchAgent exports IMSG_LOG_DIR, the same
 # directory launchd opened the log in.
 prepare_private_log() {
+    local private_log_dir private_log private_log_size rotation_tmp
     private_log_dir=$(environment_private_log_dir)
     case "$private_log_dir" in
         /*) ;;
@@ -75,9 +83,9 @@ prepare_private_log() {
             ;;
     esac
     private_log="$private_log_dir/$1.log"
-    ensure_owned_directory "$private_log_dir"
-    reject_symlink_components "$private_log"
-    reject_symlink_components "$private_log.old"
+    ensure_owned_directory "$private_log_dir" || return 1
+    reject_symlink_components "$private_log" || return 1
+    reject_symlink_components "$private_log.old" || return 1
     if [ -e "$private_log" ] && [ ! -f "$private_log" ]; then
         echo "Refusing non-regular private $1 log." >&2
         return 1
@@ -89,20 +97,23 @@ prepare_private_log() {
     if [ ! -f "$private_log" ]; then
         return 0
     fi
-    chmod 600 "$private_log"
+    chmod 600 "$private_log" || return 1
 
     # launchd opens the log before the runner starts, so rotate by copying and
     # truncating the existing inode. Renaming would leave this run writing to
     # the renamed file descriptor.
     private_log_size=$(/usr/bin/stat -f '%z' "$private_log" 2>/dev/null || echo 0)
     if [ "$private_log_size" -gt 10485760 ]; then
-        rotation_tmp=$(mktemp "$private_log_dir/.$1.XXXXXX")
-        trap 'rm -f "$rotation_tmp"' EXIT
-        cp "$private_log" "$rotation_tmp"
-        chmod 600 "$rotation_tmp"
-        mv -f "$rotation_tmp" "$private_log.old"
-        trap - EXIT
-        : > "$private_log"
-        chmod 600 "$private_log"
+        rotation_tmp=$(mktemp "$private_log_dir/.$1.XXXXXX") || return 1
+        if ! {
+            cp "$private_log" "$rotation_tmp" \
+                && chmod 600 "$rotation_tmp" \
+                && mv -f "$rotation_tmp" "$private_log.old"
+        }; then
+            rm -f "$rotation_tmp"
+            return 1
+        fi
+        : > "$private_log" || return 1
+        chmod 600 "$private_log" || return 1
     fi
 }

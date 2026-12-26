@@ -23,6 +23,7 @@ import pytest
 TESTS = Path(__file__).resolve().parent
 # The name each test module binds an action module to, and the module itself.
 ACTION_MODULES = {
+    "action_backlog": "saidwhen.actions.backlog",
     "action_scanner": "saidwhen.actions.scanner",
     "action_extraction": "saidwhen.actions.extraction",
     "action_ledger": "saidwhen.actions.ledger",
@@ -32,7 +33,7 @@ ACTION_MODULES = {
     "action_text": "saidwhen.actions.text",
 }
 _PATCH = re.compile(
-    r"monkeypatch\.setattr\(\s*(?P<module>action_[a-z_]+)\s*,\s*\"(?P<name>[A-Za-z_][A-Za-z_0-9]*)\"",
+    r"monkeypatch\.setattr\(\s*(?P<module>action_[a-z_]+)\s*,\s*[\"'](?P<name>[A-Za-z_][A-Za-z_0-9]*)[\"']",
     re.MULTILINE,
 )
 

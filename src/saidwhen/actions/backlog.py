@@ -8,8 +8,10 @@ messages waiting. ``index_status`` reports this backlog.
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from dataclasses import dataclass
+from typing import Any
 
 from saidwhen import config
 from saidwhen.actions.extraction import _TRIGGER_FILTER_SQL
@@ -23,20 +25,67 @@ class ScanBacklog:
     oldest_unix: float | None
 
 
+def parse_scanner_state_dict(data: object) -> dict[str, Any]:
+    """Validate persisted ``scanner_state.json`` structure identically across readers."""
+    if not isinstance(data, dict):
+        raise RuntimeError("scanner state must be a JSON object")
+    last_scan = data.get("last_scan_unix", 0)
+    last_rowid = data.get("last_rowid", 0)
+    if isinstance(last_rowid, bool) or not isinstance(last_rowid, int) or last_rowid < 0:
+        raise RuntimeError("scanner state has an invalid last_rowid")
+    rowid_initialized = data.get(
+        "rowid_watermark_initialized",
+        last_rowid > 0,
+    )
+    last_revision_apple = data.get("last_revision_apple", 0)
+    last_revision_rowid = data.get("last_revision_rowid", 0)
+    revision_initialized = data.get(
+        "revision_watermark_initialized",
+        "last_revision_apple" in data and "last_revision_rowid" in data,
+    )
+    if (
+        isinstance(last_scan, bool)
+        or not isinstance(last_scan, (int, float))
+        or not math.isfinite(last_scan)
+        or last_scan < 0
+    ):
+        raise RuntimeError("scanner state has an invalid last_scan_unix")
+    if not isinstance(rowid_initialized, bool):
+        raise RuntimeError("scanner state has an invalid rowid_watermark_initialized")
+    if (
+        isinstance(last_revision_apple, bool)
+        or not isinstance(last_revision_apple, int)
+        or last_revision_apple < 0
+    ):
+        raise RuntimeError("scanner state has an invalid last_revision_apple")
+    if (
+        isinstance(last_revision_rowid, bool)
+        or not isinstance(last_revision_rowid, int)
+        or last_revision_rowid < 0
+    ):
+        raise RuntimeError("scanner state has an invalid last_revision_rowid")
+    if not isinstance(revision_initialized, bool):
+        raise RuntimeError("scanner state has an invalid revision_watermark_initialized")
+    return {
+        "last_scan_unix": float(last_scan),
+        "last_rowid": last_rowid,
+        "rowid_watermark_initialized": rowid_initialized,
+        "last_revision_apple": last_revision_apple,
+        "last_revision_rowid": last_revision_rowid,
+        "revision_watermark_initialized": revision_initialized,
+    }
+
+
 def _scanned_to_rowid() -> int | None:
     """Return the last row a live scan passed, or ``None`` before the first one."""
     try:
-        state = config.read_private_json(config.DATA_DIR / config.SCANNER_STATE_NAME)
+        raw_state = config.read_private_json(config.DATA_DIR / config.SCANNER_STATE_NAME)
     except FileNotFoundError:
         return None
     except (config.PrivateFileError, UnicodeError, json.JSONDecodeError) as e:
         raise RuntimeError("scanner state is unreadable") from e
-    if not isinstance(state, dict):
-        raise RuntimeError("scanner state must be a JSON object")
-    rowid = state.get("last_rowid", 0)
-    if isinstance(rowid, bool) or not isinstance(rowid, int) or rowid < 0:
-        raise RuntimeError("scanner state has an invalid last_rowid")
-    return rowid if state.get("rowid_watermark_initialized", rowid > 0) else None
+    state = parse_scanner_state_dict(raw_state)
+    return int(state["last_rowid"]) if state["rowid_watermark_initialized"] else None
 
 
 def scan_backlog(conn: sqlite3.Connection) -> ScanBacklog | None:

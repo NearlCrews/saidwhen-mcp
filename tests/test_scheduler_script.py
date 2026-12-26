@@ -431,6 +431,51 @@ def test_runner_rotates_an_oversized_log_in_place(tmp_path):
     assert sorted(path.name for path in logs.iterdir()) == [log.name, rotated.name]
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="scripts use BSD stat")
+def test_private_log_helpers_reject_relative_paths_and_propagate_failure_in_if_context(
+    tmp_path,
+):
+    private_log_sh = ROOT / "scripts" / "private-log.sh"
+    target_dir = tmp_path.resolve() / "elsewhere"
+    target_dir.mkdir()
+    link = tmp_path.resolve() / "symlinked-parent"
+    link.symlink_to(target_dir, target_is_directory=True)
+
+    rel_result = subprocess.run(
+        [
+            "/bin/bash",
+            "-c",
+            f'set -euo pipefail; . "{private_log_sh}"; ensure_owned_directory "relative/dir"',
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert rel_result.returncode != 0
+    assert "non-absolute" in rel_result.stderr
+    assert not (tmp_path / "relative").exists()
+
+    if_result = subprocess.run(
+        [
+            "/bin/bash",
+            "-c",
+            (
+                f'set -euo pipefail; . "{private_log_sh}"; '
+                f'if ensure_owned_directory "{link}/child"; then exit 99; fi'
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert if_result.returncode == 0
+    assert "Refusing symlink component" in if_result.stderr
+    assert not (target_dir / "child").exists()
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="scripts use BSD stat and plutil")
 @pytest.mark.parametrize("kind", KINDS)
 def test_scripts_find_their_project_with_cdpath_exported(tmp_path, kind):

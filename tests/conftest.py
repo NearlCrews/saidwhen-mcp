@@ -7,6 +7,7 @@ specially, but doesn't add them to ``sys.modules`` under their bare name.
 
 import os
 import sys
+import threading
 from datetime import date
 from pathlib import Path
 
@@ -58,8 +59,8 @@ def _sandbox_private_paths(monkeypatch, tmp_path):
     # on a contact refresh; point it at a path that does not exist unless a
     # test builds one.
     monkeypatch.setattr(db, "_APPLE_ADDRESSBOOK_ROOT", tmp_path / "blocked-addressbook")
-    db.close_conn()
-    monkeypatch.setattr(db, "_local", type("_TestLocal", (), {})())
+    db.close_all_conns()
+    monkeypatch.setattr(db, "_local", threading.local())
 
     action_module = sys.modules.get("saidwhen.actions.scanner")
     if action_module is not None:
@@ -67,7 +68,7 @@ def _sandbox_private_paths(monkeypatch, tmp_path):
         # The same file sync and search lock, as in production.
         monkeypatch.setattr(action_module, "_LOCK_FILE", data_dir / "sync.lock")
     yield
-    db.close_conn()
+    db.close_all_conns()
 
 
 @pytest.fixture(autouse=True)
@@ -150,6 +151,9 @@ def _reset_provider_caches():
         sync_module = sys.modules.get("saidwhen.sync")
         if sync_module is not None:
             sync_module._lance_table_cache = None
+        mcp_module = sys.modules.get("saidwhen.mcp_server")
+        if mcp_module is not None:
+            mcp_module._reset_status_caches()
 
     reset()
     yield
@@ -199,10 +203,10 @@ def mirror(tmp_path, monkeypatch):
 
     path = tmp_path / "imessages.db"
     monkeypatch.setattr(config, "SQLITE_DB", path)
-    monkeypatch.setattr(db, "_local", type("L", (), {})())
+    monkeypatch.setattr(db, "_local", threading.local())
     conn = db.get_conn(path)
     yield conn
-    conn.close()
+    db.close_all_conns()
 
 
 @pytest.fixture

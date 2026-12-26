@@ -4,10 +4,10 @@ Uses ``InstalledAppFlow`` for first-run OAuth consent, then refreshes
 service-specific tokens transparently on subsequent calls.
 
 Files (all owner-only, 0600):
-- ``$GOOGLE_AUTH_DIR/client_secret.json`` — OAuth client config you download
+- ``$IMSG_GOOGLE_AUTH_DIR/client_secret.json`` — OAuth client config you download
   from console.cloud.google.com (Desktop app credential type).
-- ``$GOOGLE_AUTH_DIR/contacts_token.json`` — People API read-only token.
-- ``$GOOGLE_AUTH_DIR/calendar_token.json`` — Calendar event read/write token.
+- ``$IMSG_GOOGLE_AUTH_DIR/contacts_token.json`` — People API read-only token.
+- ``$IMSG_GOOGLE_AUTH_DIR/calendar_token.json`` — Calendar event read/write token.
 
 Older installations used one combined ``token.json``. A valid combined token
 is migrated once into the two service-specific stores without printing or
@@ -18,7 +18,7 @@ otherwise exposing its contents.
 Usage::
 
     from saidwhen.integrations.google_api import get_calendar_service, get_people_service
-    cal = get_calendar_service()
+    cal = get_calendar_service(interactive=False)
     cal.events().insert(calendarId="primary", body=event).execute()
 """
 
@@ -55,6 +55,14 @@ GoogleService = Literal["contacts", "calendar"]
 GOOGLE_HTTP_TIMEOUT_SECONDS = 30
 GOOGLE_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 _GOOGLE_AUTH_URI = "https://accounts.google.com/o/oauth2/auth"
+_GOOGLE_AUTH_URIS = frozenset(
+    {
+        _GOOGLE_AUTH_URI,
+        "https://accounts.google.com/o/oauth2/v2/auth",
+    }
+)
+_GOOGLE_LOOPBACK_REDIRECT_URIS = frozenset({"http://localhost", "http://localhost/"})
+_GOOGLE_ALLOWED_REDIRECT_URIS = _GOOGLE_LOOPBACK_REDIRECT_URIS | {"urn:ietf:wg:oauth:2.0:oob"}
 _GOOGLE_TOKEN_URI = "https://oauth2.googleapis.com/token"  # noqa: S105 - public endpoint
 
 
@@ -178,6 +186,17 @@ def _validate_authorized_user_info(info: dict[str, Any]) -> None:
     if info.get("universe_domain", "googleapis.com") != "googleapis.com":
         raise ValueError("OAuth universe is not the supported Google domain")
     _validate_client_credentials(info)
+    for optional_field in ("token", "refresh_token", "expiry", "quota_project_id"):
+        value = info.get(optional_field)
+        if value is not None and not isinstance(value, str):
+            raise ValueError(f"OAuth {optional_field} must be text")
+    scopes = info.get("scopes")
+    if (
+        scopes is not None
+        and not isinstance(scopes, str)
+        and not (isinstance(scopes, list) and all(isinstance(scope, str) for scope in scopes))
+    ):
+        raise ValueError("OAuth scopes are invalid")
 
 
 def _validate_client_config(client_config: dict[str, Any]) -> None:
@@ -185,7 +204,7 @@ def _validate_client_config(client_config: dict[str, Any]) -> None:
     installed = client_config.get("installed")
     if not isinstance(installed, dict):
         raise ValueError("OAuth configuration is not a Desktop app")
-    if installed.get("auth_uri") != _GOOGLE_AUTH_URI:
+    if installed.get("auth_uri") not in _GOOGLE_AUTH_URIS:
         raise ValueError("OAuth authorization endpoint is not the supported Google origin")
     if installed.get("token_uri") != _GOOGLE_TOKEN_URI:
         raise ValueError("OAuth token endpoint is not the supported Google origin")
@@ -195,7 +214,8 @@ def _validate_client_config(client_config: dict[str, Any]) -> None:
         not isinstance(redirect_uris, list)
         or not redirect_uris
         or len(redirect_uris) > 10
-        or not all(uri in {"http://localhost", "http://localhost/"} for uri in redirect_uris)
+        or not any(uri in _GOOGLE_LOOPBACK_REDIRECT_URIS for uri in redirect_uris)
+        or not all(uri in _GOOGLE_ALLOWED_REDIRECT_URIS for uri in redirect_uris)
     ):
         raise ValueError("OAuth redirect URI is not a supported loopback URI")
 
@@ -211,7 +231,7 @@ def _load_token(path: Path, scopes: tuple[str, ...]) -> Credentials | None:
         # Narrow the in-process credential metadata to this service even when
         # a legacy refresh token was originally granted both scopes.
         return Credentials.from_authorized_user_info(info, scopes)
-    except (FileNotFoundError, ValueError):
+    except (FileNotFoundError, ValueError, TypeError, AttributeError):
         return None
 
 
@@ -237,7 +257,7 @@ def _migrate_legacy_combined_token() -> bool:
         legacy_info = _read_auth_json(_LEGACY_TOKEN_PATH)
         _validate_authorized_user_info(legacy_info)
         legacy = Credentials.from_authorized_user_info(legacy_info)
-    except (FileNotFoundError, ValueError):
+    except (FileNotFoundError, ValueError, TypeError, AttributeError):
         return False
     if not legacy.has_scopes(SCOPES):
         return False
@@ -314,7 +334,7 @@ def get_credentials(
     if creds and creds.valid:
         return creds
 
-    if creds and creds.expired and creds.refresh_token:
+    if creds and not creds.valid and creds.refresh_token:
         # Refresh through the same bounded, redirect-refusing transport that
         # API calls use; its constructor timeout bounds each socket operation.
         refresh_http = _BoundedHttp(timeout=GOOGLE_HTTP_TIMEOUT_SECONDS)
@@ -359,9 +379,14 @@ def get_credentials(
     # localhost port, and exchanges the auth code for a token. ``port=0``
     # picks a free port so we don't collide with an in-use one.
     try:
-        creds = flow.run_local_server(port=0, timeout_seconds=300)
+        creds = flow.run_local_server(port=0, timeout_seconds=300, prompt="consent")
     except Exception as e:  # noqa: BLE001  # OAuth flow raises library-specific errors; rewrapped without detail
         raise GoogleAuthError(f"OAuth consent failed ({type(e).__name__})") from None
+    finally:
+        session = getattr(flow, "oauth2session", None)
+        close_session = getattr(session, "close", None)
+        if callable(close_session):
+            close_session()
     _save_token(creds, token_path)
     return creds
 

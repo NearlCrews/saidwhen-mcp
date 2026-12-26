@@ -69,6 +69,7 @@ def _is_reference(token: str) -> bool:
     )
 
 
+_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 # The most text of one message that is scanned for reference codes.
 MAX_REFERENCE_TEXT_CHARS = 4_000
 
@@ -76,16 +77,15 @@ MAX_REFERENCE_TEXT_CHARS = 4_000
 def message_references(text: str | None) -> frozenset[str]:
     """Return the reference codes a message names, such as an order number.
 
-    Only the token shape above counts, so times, doses, and shouted words
-    are not codes. A token wrongly taken for a code can at worst let a
-    repeat through as a second item; it never drops one.
+    Only the token shape above counts, so times, doses, shouted words, and URL
+    path slugs are not codes. A token wrongly taken for a code can at worst let
+    a repeat through as a second item; it never drops one.
     """
     if not text:
         return frozenset()
+    without_urls = _URL_RE.sub(" ", text[:MAX_REFERENCE_TEXT_CHARS])
     return frozenset(
-        token
-        for token in _REFERENCE_TOKEN_RE.findall(text[:MAX_REFERENCE_TEXT_CHARS])
-        if _is_reference(token)
+        token for token in _REFERENCE_TOKEN_RE.findall(without_urls) if _is_reference(token)
     )
 
 
@@ -200,7 +200,7 @@ def _tagged_title(title: str, sender: str) -> str:
 
 
 def _tagged_notes(description: str, sender: str) -> str:
-    """Label extracted text before it reaches another synced surface."""
+    """Build canonical origin-tagged notes text for payload deduplication signatures."""
     safe_sender = _sanitize_origin_component(sender)
     origin = f" (From: {safe_sender})" if safe_sender else ""
     return _sanitize_arg(

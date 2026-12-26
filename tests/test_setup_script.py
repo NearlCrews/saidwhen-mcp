@@ -146,6 +146,36 @@ def test_setup_refuses_a_symlinked_vector_store(staged: _Staged) -> None:
     assert list(elsewhere.iterdir()) == []
 
 
+def test_setup_hardens_existing_dotenv_before_resolving_data_dir(staged: _Staged) -> None:
+    """A 0644 .env with custom IMSG_DATA_DIR is hardened to 0600 before config.DATA_DIR runs."""
+    shutil.copytree(ROOT / "src", staged.project / "src")
+    custom_data_dir = staged.project.parent / "custom-private-data"
+    dotenv = staged.project / ".env"
+    dotenv.write_text(
+        f"IMSG_DATA_DIR={custom_data_dir}\nIMSG_ENABLE_SEMANTIC_INDEX=0\n",
+        encoding="utf-8",
+    )
+    dotenv.chmod(0o644)
+    env = {k: v for k, v in staged.env.items() if k != "IMSG_SKIP_DOTENV"}
+    env["PYTHONPATH"] = str(staged.project / "src")
+
+    result = subprocess.run(
+        [str(staged.project / "setup.sh")],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert _mode(dotenv) == 0o600
+    assert f"Data directory: {custom_data_dir}" in result.stdout
+    assert custom_data_dir.is_dir()
+    assert _mode(custom_data_dir) == 0o700
+    assert not staged.data_dir.exists()
+
+
 def test_setup_finds_its_checkout_with_cdpath_exported(staged: _Staged) -> None:
     base = staged.project.parent
     relative = str((staged.project / "setup.sh").relative_to(base))

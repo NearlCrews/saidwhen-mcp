@@ -12,13 +12,24 @@ usage() {
     exit 2
 }
 
+if [ "$#" -gt 2 ]; then
+    usage
+fi
+case "${HOME:-}" in
+    /*) ;;
+    *)
+        echo "HOME must be an absolute path." >&2
+        exit 1
+        ;;
+esac
+
 # bootout returns before a running job has exited, and launchd refuses to load
 # the new job while the old one is still listed. Wait for it to leave, then try
 # a few times: at most 14 pauses of one second. Tests set the pause to zero.
 RETRY_SECONDS="${IMSG_SCHEDULER_RETRY_SECONDS:-1}"
 
 wait_until_unloaded() {
-    checks=0
+    local checks=0
     while [ "$checks" -lt 10 ] && launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; do
         sleep "$RETRY_SECONDS" || true
         checks=$((checks + 1))
@@ -26,7 +37,7 @@ wait_until_unloaded() {
 }
 
 load_agent() {
-    attempts=1
+    local attempts=1 load_error
     until load_error=$(launchctl bootstrap "$DOMAIN" "$TARGET" 2>&1); do
         if [ "$attempts" -ge 5 ]; then
             echo "launchd did not load $LABEL after $attempts attempts: $load_error" >&2
@@ -110,7 +121,7 @@ case "${1:-status}" in
         # owner may change what launchd runs, and a stricter mode would be
         # undone by the next update of the file.
         chmod u+x,go-w "$RUNNER"
-        target_tmp=$(mktemp "$HOME/Library/LaunchAgents/$LABEL.XXXXXX")
+        target_tmp=$(mktemp "$HOME/Library/LaunchAgents/.$LABEL.plist.XXXXXX")
         cleanup() {
             rm -f "$target_tmp"
         }
@@ -137,9 +148,16 @@ case "${1:-status}" in
         wait_until_unloaded
         load_agent
         echo "Installed $LABEL ($INSTALL_NOTE)."
-        echo "Verify the background run (terminal Full Disk Access does not prove"
-        echo "LaunchAgent access):"
-        echo "  tail -n 50 \"$LOG_FILE\""
+        if [ "$KIND" = "sync" ]; then
+            echo "Verify the background run (terminal Full Disk Access does not prove"
+            echo "LaunchAgent access):"
+            echo "  tail -n 50 \"$LOG_FILE\""
+        else
+            echo "The hourly job does not run at load and stays inert unless IMSG_ACTIONS_ENABLED=1."
+            echo "Check status or inspect the log after the first hourly run:"
+            echo "  ./setup.sh --action-scheduler-status"
+            echo "  tail -n 50 \"$LOG_FILE\""
+        fi
         ;;
     status)
         if ! launchctl print "$DOMAIN/$LABEL"; then

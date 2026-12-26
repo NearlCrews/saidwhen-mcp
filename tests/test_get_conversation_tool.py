@@ -9,7 +9,7 @@ def _fake_conv(n):
     rows = [
         {
             "message_id": i,
-            "timestamp": f"2025-01-{i:02d} 12:00",
+            "timestamp": f"2025-{(i - 1) // 28 + 1:02d}-{(i - 1) % 28 + 1:02d} 12:00",
             "sender": "Alice",
             "text": f"hello {i}",
         }

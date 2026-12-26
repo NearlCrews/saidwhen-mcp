@@ -96,13 +96,16 @@ def decode(blob: object) -> str | None:
     if anchor < 0:
         return None
 
-    # After the class name, typedstream encodes version numbers then a
-    # "+" (0x2b) marker that introduces the raw string literal.
+    # After the class name, typedstream encodes class-version headers then a
+    # "\x84\x01+" C-string type descriptor before any "\x86" end-of-object tag.
+    # Bounding the header scan avoids false-matching a 0x2b ("+") byte inside a
+    # later payload or attribute-run range when a blob uses a non-"+" encoding.
     tail = blob[anchor:]
-    plus_idx = tail.find(b"+")
-    if plus_idx < 0:
+    header = tail[:64].split(b"\x86", 1)[0]
+    marker_idx = header.find(b"\x84\x01+")
+    if marker_idx < 0:
         return None
-    cursor = plus_idx + 1
+    cursor = marker_idx + 3
 
     decoded_length = _read_length(tail, cursor, byte_order)
     if decoded_length is None:
